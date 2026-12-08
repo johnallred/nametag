@@ -6,3 +6,4 @@ releases/
 *.key
 demo/
 keys-github/
+.DS_Store
