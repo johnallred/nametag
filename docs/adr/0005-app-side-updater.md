@@ -1,7 +1,7 @@
 # Update logic lives in the app; the launcher stays minimal
 
-The launcher is the one component that doesn't update itself
-([ADR-0002](0002-launcher-and-versioned-folders.md)). Any bug in it is effectively
+The launcher is the one component that updates only by a narrow, checked path
+([ADR-0007](0007-launcher-self-update.md)). Any bug in it is effectively
 permanent on every installed client. So we keep it as small as possible:
 
 - take the single-instance lock

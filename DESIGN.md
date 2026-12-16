@@ -25,8 +25,8 @@ questions I would have asked, the answer I guessed, and what each guess led to.
 | 8 | Should clients ever move to an older version? | Never because the server said so. Locally, yes, if a new version is broken. | Anti-downgrade rule on manifests. Automatic local rollback on failed health checks ([ADR-0006](docs/adr/0006-health-check-and-rollback.md)). |
 | 9 | How many clients? | Potentially very many. | The server serves static files and could be replaced by a CDN. Poll jitter avoids a thundering herd. |
 | 10 | Is OS code signing (Authenticode, Apple notarization) expected? | No certificates are available for an exercise. | Out of scope, listed under known limitations. |
-| 11 | Must the updater itself be updatable? | The update *logic* must be. The bootstrap may be frozen. | The update logic lives in the versioned app, and the launcher stays minimal ([ADR-0005](docs/adr/0005-app-side-updater.md)). |
-| 12 | Are release channels or staged rollouts required? | No. | One `stable` channel. The manifest format leaves room for both. |
+| 11 | Must the updater itself be updatable? | The update *logic* must be. The bootstrap may be frozen. | The update logic lives in the versioned app, and the launcher stays minimal ([ADR-0005](docs/adr/0005-app-side-updater.md)). The launcher can also replace itself when a signed release offers a newer one ([ADR-0007](docs/adr/0007-launcher-self-update.md)). |
+| 12 | Are release channels or staged rollouts required? | Not at first, but cheap to support. | Signed `channel` and `rolloutPercent` fields, a per-client pin, and mandatory minimum versions ([ADR-0008](docs/adr/0008-release-controls.md)). The default stays one `stable` channel at 100%. |
 | 13 | Must the program work offline? | Yes. A failed update check must never stop the program. | Update errors are logged and retried with backoff. The current version keeps running. |
 
 ## Architecture
@@ -219,6 +219,11 @@ variable, and never committed. Tests generate throwaway keys.
 | Tick interval | 5 seconds | `config.json` → `tickIntervalMs`, env `NAMETAG_TICK_INTERVAL_MS` |
 | Launcher health timeout / probation / shutdown deadline | 10 s / 30 s / 5 s | env `NAMETAG_HEALTH_TIMEOUT_MS`, `NAMETAG_PROBATION_MS`, `NAMETAG_SHUTDOWN_TIMEOUT_MS` (tests and demos; the launcher has no config file, to keep it minimal) |
 | Data directory | per-OS location above | env `NAMETAG_DATA_DIR` (used by tests) |
+| Release channel | `stable` | `config.json` → `channel`, env `NAMETAG_CHANNEL` |
+| Pinned version (do not go above) | none | `config.json` → `pinnedVersion`, env `NAMETAG_PINNED_VERSION` |
+| Retry backoff start | 60 seconds | `config.json` → `retryBaseSeconds`, env `NAMETAG_RETRY_BASE_SECONDS` |
+| Longest wait for the app to go idle | 15 minutes | `config.json` → `maxDeferSeconds`, env `NAMETAG_MAX_DEFER_SECONDS` |
+| Fleet telemetry | on | env `NAMETAG_TELEMETRY=off` sends nothing |
 
 Environment variables take precedence over `config.json`, which takes precedence over
 built-in values. An invalid value is logged and skipped, never fatal. The signing public
@@ -251,12 +256,11 @@ so a failed update on a client machine can be reconstructed from its logs alone.
 
 | Limitation | Why it's acceptable for now | How it would be addressed |
 |---|---|---|
-| The launcher doesn't update itself | It's small and changes rarely. `minLauncherVersion` stops the app from staging releases the launcher can't run, and logs that a manual update is needed. | Stage a new launcher beside the old one. On Windows, rename the running exe aside (allowed while it's running) and move the new one into place. On POSIX, `rename` over it. Then re-exec. |
-| Upgrading the Node runtime requires a launcher update | It follows from the item above. | Same as above. |
+| The launcher can't recover from a new launcher that swaps in but won't start | Self-update ([ADR-0007](docs/adr/0007-launcher-self-update.md)) keeps the old file as `nametag.old` until the new one runs, and every swap is checked first. | A watchdog: the old launcher waits for the new one to report healthy and swaps back if it does not. Windows and macOS behavior is untested. |
+| Upgrading the Node runtime requires a launcher update | Launcher self-update delivers it, once a launcher with that feature is installed. | The first self-update needs one manual install. |
 | No OS code signing or notarization | No certificates for an exercise. | Authenticode for the Windows launcher. Developer ID signing and notarization on macOS. |
 | No key rotation | One key keeps the trust model simple to reason about. | Ship the next public key in a signed release before retiring the current one, or move to a root-key/online-key scheme like TUF. |
 | No zero-gap handoff | Question 5: a gap of about a second is acceptable. | Hand listening sockets to the new process. This differs per OS. |
-| No staged rollout | Not required (question 12). | Add a rollout percentage to the manifest. Clients compare it against a stable hash of an install ID. |
 | No MSI, pkg or deb installers | Unpacking an archive into the data directory is enough to demonstrate the update path. | Native installers that do the same per-user install. |
 | The single-instance lock is a PID file | Node has no portable OS file lock. A stale lock from a crashed launcher is detected by checking whether its PID is alive. | If the OS reuses a dead launcher's PID, the lock looks held until that process exits. Two launchers starting at the same instant over a stale lock could both clear it. A named pipe or Unix socket lock, which the OS releases on exit, would close both gaps. |
 | Single-file releases only | The app is one bundle. | A release becomes a file list, each file with its own hash, staged the same way. |
@@ -270,3 +274,5 @@ so a failed update on a client machine can be reconstructed from its logs alone.
 5. [Update logic lives in the app, not the launcher](docs/adr/0005-app-side-updater.md)
 6. [Health check and automatic rollback](docs/adr/0006-health-check-and-rollback.md)
 7. [Launcher self-update](docs/adr/0007-launcher-self-update.md)
+8. [Release controls: channels, rollout, pins, mandatory minimums](docs/adr/0008-release-controls.md)
+9. [Resilient delivery](docs/adr/0009-resilient-delivery.md)
