@@ -452,7 +452,7 @@ done | sort
 pkill -TERM -f 'practice/client-[0-9]*/nametag'
 ```
 
-**Look at:** the ten first-check timestamps spread across about 20 seconds instead of landing within one second. Say that a 503 with `Retry-After` is honored by waiting the longer of the backoff and the header (covered by a unit test, not shown live).
+**Look at:** the ten first-check timestamps spread across about 20 seconds instead of landing within one second. A 503 with `Retry-After` is honored by waiting the longer of the backoff and the header (covered by a unit test, not shown live).
 
 **Where to look:** T4 (the sorted timestamps).
 
@@ -617,7 +617,7 @@ for v in 1.0.1 1.0.2 1.0.3; do ship $v; sleep 15; done
 ls practice/client/versions
 ```
 
-**Look at:** only two folders, `1.0.2` and `1.0.3`, and `cleaned up` lines in `launcher.log` right after each `new version confirmed`. For the disk check, say that a real full disk is awkward to stage on a laptop, so the injected-free-space unit test is the proof.
+**Look at:** only two folders, `1.0.2` and `1.0.3`, and `cleaned up` lines in `launcher.log` right after each `new version confirmed`. The disk check is not shown live: a real full disk is awkward to stage on a laptop, so the injected-free-space unit test is the proof.
 
 **Where to look:** T4 for the `ls`, T3 for the launcher log lines.
 
@@ -712,7 +712,7 @@ npm run server -- --root practice/releases --manifest-max-age 60
 curl -sI http://127.0.0.1:8080/manifest.json | grep -i cache-control              # public, max-age=60
 ```
 
-**Look at:** requests per second and p95 latency (about 2,300 per second and 40 ms on a small Linux box, yours will differ), then the header change. Say that a real deployment would put a CDN in front of the static files.
+**Look at:** requests per second and p95 latency (about 2,300 per second and 40 ms on a small Linux box, yours will differ), then the header change. A real deployment would put a CDN in front of the static files.
 
 **Where to look:** T4 (the load output and the header lines).
 
@@ -742,7 +742,7 @@ pkill -f 'practice/client/nametag'    # stop it when you are done
 
 On a Mac, use `darwin-arm64` (or `darwin-x64`) in `--launcher-target`, and build `dist/launcherB` on the Mac.
 
-**Look at:** in `app.log`, `downloading launcher` then `launcher staged` with `launcherVersion` 1.2.0 and `running` 1.1.0. In `launcher.log`, `launcher updated; restarting` from 1.1.0 to 1.2.0, then a new `launcher started` line with version 1.2.0 and `removed the previous launcher`. `launcher-updates.json` lists 1.2.0 as tried, so a mislabeled build cannot loop. `ls` shows no `nametag.old` and an empty `launcher-staged`. The client in T2 goes quiet because the new launcher runs detached; the app keeps ticking in `app.log`. Say the honest limits: a launcher built before this feature cannot act on the message, there is no watchdog if a new launcher swaps in but will not start (the old file is kept as `nametag.old` until the new one runs), and Windows and macOS signing were not tested. The swap, claim checks and rollback paths are covered by unit tests.
+**Look at:** in `app.log`, `downloading launcher` then `launcher staged` with `launcherVersion` 1.2.0 and `running` 1.1.0. In `launcher.log`, `launcher updated; restarting` from 1.1.0 to 1.2.0, then a new `launcher started` line with version 1.2.0 and `removed the previous launcher`. `launcher-updates.json` lists 1.2.0 as tried, so a mislabeled build cannot loop. `ls` shows no `nametag.old` and an empty `launcher-staged`. The client in T2 goes quiet because the new launcher runs detached; the app keeps ticking in `app.log`. The honest limits: a launcher built before this feature cannot act on the message, there is no watchdog if a new launcher swaps in but will not start (the old file is kept as `nametag.old` until the new one runs), and Windows and macOS signing were not tested. The swap, claim checks and rollback paths are covered by unit tests.
 
 **Where to look:** T4 for the grep and `ls` output.
 
