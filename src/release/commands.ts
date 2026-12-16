@@ -5,7 +5,7 @@ import { createHash, createPublicKey, type KeyObject } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "../shared/fs.ts";
-import { createSignedManifest, readSignedManifest, type Release } from "../shared/manifest.ts";
+import { createSignedManifest, readSignedManifest, type LauncherBuild, type Release } from "../shared/manifest.ts";
 import { compareVersions, parseVersion } from "../shared/semver.ts";
 import { decodePrivateKey, decodePublicKey, generateSigningKeyPair } from "../shared/signing.ts";
 
@@ -65,6 +65,13 @@ export interface PublishOptions {
   /** Per-platform builds: platform key to built file, e.g. { "linux-x64": "dist/linux.cjs" }. */
   readonly targets?: Readonly<Record<string, string>>;
   /**
+   * Per-platform launcher executables, e.g. { "linux-x64": "dist/launcher/nametag" }, all of
+   * the version in `launcherVersion`. Omit to keep the launchers of the previous release.
+   */
+  readonly launcherTargets?: Readonly<Record<string, string>>;
+  /** The version the files in `launcherTargets` are. Required with them. */
+  readonly launcherVersion?: string;
+  /**
    * Where the artifact goes relative to the manifest. "versioned" (default) uses
    * `artifacts/<version>/app.cjs`, for the static update server. "flat" uses
    * `app-<version>.cjs` next to the manifest, which is the shape of a GitHub
@@ -122,6 +129,8 @@ export async function publish(options: PublishOptions): Promise<Release> {
     artifacts[key] = { url, size: content.length, sha256: digest };
   }
 
+  const launchers = await storeLaunchers(options, root, previous?.launchers);
+
   const release: Release = {
     version,
     channel,
@@ -132,9 +141,41 @@ export async function publish(options: PublishOptions): Promise<Release> {
     ...(options.rolloutPercent === undefined ? {} : { rolloutPercent: options.rolloutPercent }),
     ...(options.minVersion === undefined ? {} : { minVersion: options.minVersion }),
     ...(Object.keys(artifacts).length === 0 ? {} : { artifacts }),
+    ...(launchers === undefined ? {} : { launchers }),
   };
   await writeManifest(root, release, privateKey);
   return release;
+}
+
+/**
+ * Stores the launcher builds named in the options and returns the manifest
+ * entries. With none named, the previous release's launchers carry forward, so
+ * an ordinary app release does not take a launcher update away from clients
+ * that have not applied it yet.
+ */
+async function storeLaunchers(
+  options: PublishOptions,
+  root: string,
+  previous: Release["launchers"],
+): Promise<Record<string, LauncherBuild> | undefined> {
+  const entries = Object.entries(options.launcherTargets ?? {});
+  if (entries.length === 0) {
+    return previous === undefined ? undefined : { ...previous };
+  }
+  const { launcherVersion } = options;
+  if (launcherVersion === undefined) {
+    throw new Error("--launcher-version is required with --launcher-target");
+  }
+  parseVersion(launcherVersion);
+  const result: Record<string, LauncherBuild> = {};
+  for (const [key, file] of entries) {
+    const content = await readFile(file);
+    const digest = createHash("sha256").update(content).digest("hex");
+    const url = `launchers/${launcherVersion}/${key}/${key.startsWith("win32") ? "nametag.exe" : "nametag"}`;
+    await storeArtifact(path.join(root, url), content, digest);
+    result[key] = { version: launcherVersion, url, size: content.length, sha256: digest };
+  }
+  return result;
 }
 
 export interface RefreshOptions {
@@ -209,6 +250,18 @@ export async function verify({ root, publicKey, now = new Date() }: VerifyOption
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   if (sha256 !== release.artifact.sha256) {
     throw new Error(`artifact sha256 is ${sha256}, manifest says ${release.artifact.sha256}`);
+  }
+  for (const [key, build] of Object.entries(release.launchers ?? {})) {
+    const file = path.resolve(root, build.url);
+    if (path.relative(path.resolve(root), file).startsWith("..")) {
+      throw new Error(`launcher url ${build.url} points outside ${root}`);
+    }
+    const content = await readFile(file).catch(() => {
+      throw new Error(`launcher ${build.url} for ${key} is missing from ${root}`);
+    });
+    if (content.length !== build.size || createHash("sha256").update(content).digest("hex") !== build.sha256) {
+      throw new Error(`launcher ${build.url} for ${key} does not match the manifest`);
+    }
   }
   return release;
 }

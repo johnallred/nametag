@@ -6,8 +6,9 @@ import { createHash, type KeyObject } from "node:crypto";
 import { mkdir, readFile, rm, stat, statfs } from "node:fs/promises";
 import path from "node:path";
 import { renameWithRetry } from "../shared/fs.ts";
+import { stagedLauncherName } from "../shared/launcher-files.ts";
 import type { Logger } from "../shared/log.ts";
-import { evaluateRelease, ManifestError, readSignedManifest, type Artifact, type Release, type RejectionReason } from "../shared/manifest.ts";
+import { evaluateRelease, launcherUpdateFor, ManifestError, readSignedManifest, type Artifact, type LauncherBuild, type Release, type RejectionReason } from "../shared/manifest.ts";
 import type { DataLayout } from "../shared/paths.ts";
 import { downloadVerified, fetchTextLimited, HttpError, VerificationError, type Fetch } from "./download.ts";
 
@@ -25,6 +26,12 @@ export interface UpdaterOptions {
   readonly pollIntervalMs: number;
   /** Called once, after a release is fully staged. Polling stops at that point. */
   readonly onStaged: (version: string) => void;
+  /**
+   * Called once per launcher version, after a newer launcher executable is
+   * downloaded, verified and placed in launcher-staged/ (ADR-0007). Absent
+   * means this app does not stage launchers.
+   */
+  readonly onLauncherStaged?: (version: string) => void;
 
   readonly channel?: string;
   /** Never stage anything newer than this. */
@@ -67,7 +74,11 @@ function isOfflineError(error: unknown): boolean {
 }
 
 export class Updater {
-  readonly #options: Required<Omit<UpdaterOptions, "fetch" | "pinnedVersion">> & { fetch: Fetch; pinnedVersion?: string };
+  readonly #options: Required<Omit<UpdaterOptions, "fetch" | "pinnedVersion" | "onLauncherStaged">> & {
+    fetch: Fetch;
+    pinnedVersion?: string;
+    onLauncherStaged?: (version: string) => void;
+  };
   readonly #abort = new AbortController();
   #timer: NodeJS.Timeout | undefined;
   #running = false;
@@ -76,6 +87,8 @@ export class Updater {
   /** The ETag and verified release from the last full manifest response. */
   #lastEtag: string | undefined;
   #lastRelease: Release | undefined;
+  /** Launcher versions already handed to the launcher by this process, so a refusal is not retried every poll. */
+  readonly #launchersOffered = new Set<string>();
 
   constructor(options: UpdaterOptions) {
     this.#options = {
@@ -119,6 +132,10 @@ export class Updater {
   /** One full check. Throws on network, signature or verification failures. */
   async checkNow(): Promise<CheckOutcome> {
     const release = await this.#fetchManifest();
+    // A launcher update does not depend on the app release being newer. It also
+    // comes first: a release that needs a newer launcher is rejected below
+    // until the launcher has moved.
+    await this.#stageLauncher(release);
     const decision = evaluateRelease(release, {
       installedVersion: this.#options.installedVersion,
       launcherVersion: this.#options.launcherVersion,
@@ -241,6 +258,57 @@ export class Updater {
     throw lastError;
   }
 
+  /** Downloads, verifies and stages a newer launcher for this machine, then tells the launcher. Never throws: the app update must go on. */
+  async #stageLauncher(release: Release): Promise<void> {
+    const { log, onLauncherStaged, platformKey, launcherVersion, channel } = this.#options;
+    if (!onLauncherStaged || release.channel !== channel || Date.parse(release.expiresAt) <= this.#options.now().getTime()) {
+      return;
+    }
+    const build = launcherUpdateFor(release, platformKey, launcherVersion);
+    if (build === null || this.#launchersOffered.has(build.version)) {
+      return;
+    }
+    try {
+      await this.#downloadLauncher(build);
+      this.#launchersOffered.add(build.version);
+      log.info("launcher staged", { launcherVersion: build.version, running: launcherVersion });
+      onLauncherStaged(build.version);
+    } catch (error) {
+      if (this.#running) {
+        log.warn("could not stage the launcher update", { launcherVersion: build.version, error });
+      }
+    }
+  }
+
+  async #downloadLauncher(build: LauncherBuild): Promise<void> {
+    const { layout, log, platformKey } = this.#options;
+    const final = path.join(layout.launcherStaging, stagedLauncherName(build.version, platformKey));
+    if (await fileMatches(final, build)) {
+      return; // A previous run staged it but died before telling the launcher.
+    }
+    const needed = build.size * 2 + 50 * 1024 * 1024;
+    const free = await this.#options.freeBytes(layout.root);
+    if (free < needed) {
+      throw new Error(`not enough disk space to stage launcher ${build.version}: need ${needed} bytes, have ${free}`);
+    }
+    await mkdir(layout.launcherStaging, { recursive: true });
+    const partial = `${final}.partial`;
+    const url = new URL(build.url, this.#options.manifestUrl);
+    log.info("downloading launcher", { launcherVersion: build.version, url: url.href, bytes: build.size });
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await downloadVerified(url, partial, build, { fetch: this.#options.fetch, signal: this.#signal(this.#options.downloadTimeoutMs) });
+        break;
+      } catch (error) {
+        if (attempt >= MAX_DOWNLOAD_ATTEMPTS || error instanceof VerificationError) {
+          await rm(partial, { force: true });
+          throw error;
+        }
+      }
+    }
+    await renameWithRetry(partial, final);
+  }
+
   // Downloads into versions/<v>.partial/ and renames it to versions/<v>/ only
   // once verified. A crash at any point leaves at most a .partial folder, which
   // the launcher deletes at startup (DESIGN.md#atomicity).
@@ -329,4 +397,13 @@ async function isStaged(dir: string, artifact: Artifact): Promise<boolean> {
     }
     throw error;
   }
+}
+
+/** True if `file` is exactly the artifact the manifest describes. */
+async function fileMatches(file: string, artifact: Artifact): Promise<boolean> {
+  const info = await stat(file).catch(() => null);
+  if (info === null || info.size !== artifact.size) {
+    return false;
+  }
+  return createHash("sha256").update(await readFile(file)).digest("hex") === artifact.sha256;
 }

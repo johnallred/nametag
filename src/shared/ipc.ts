@@ -10,7 +10,13 @@ export type AppMessage =
   /** Startup finished; ends the health-check wait (ADR-0006). */
   | { readonly type: "healthy" }
   /** A verified release is in versions/<version>/ and ready to switch to. */
-  | { readonly type: "staged"; readonly version: string };
+  | { readonly type: "staged"; readonly version: string }
+  /**
+   * A verified launcher executable is in launcher-staged/ (ADR-0007). A launcher
+   * that predates this message logs "ignoring unknown message from app" and
+   * carries on, so it is safe to send.
+   */
+  | { readonly type: "launcher-staged"; readonly version: string };
 
 /** Launcher → app. */
 export type LauncherMessage =

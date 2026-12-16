@@ -4,6 +4,7 @@ import {
   bucketFor,
   createSignedManifest,
   evaluateRelease,
+  launcherUpdateFor,
   ManifestError,
   readSignedManifest,
   validateRelease,
@@ -291,5 +292,40 @@ describe("per-platform artifacts", () => {
     assert.deepEqual(validateRelease({ ...release, artifacts: { "linux-x64": entry } }).artifacts, { "linux-x64": entry });
     assert.throws(() => validateRelease({ ...release, artifacts: { "linux-x64": { ...entry, sha256: "nope" } } }), ManifestError);
     assert.throws(() => validateRelease({ ...release, artifacts: { "../etc": entry } }), /under a key like/);
+  });
+});
+
+describe("launcher builds in a release", () => {
+  const withLaunchers = {
+    ...release,
+    launchers: { "linux-x64": { version: "1.2.0", url: "launchers/1.2.0/linux-x64/nametag", size: 100, sha256: "b".repeat(64) } },
+  };
+
+  it("survive signing and reading", () => {
+    const manifest = createSignedManifest(withLaunchers, privateKey);
+    assert.deepEqual(readSignedManifest(manifest, publicKey).launchers, withLaunchers.launchers);
+  });
+
+  for (const [label, entry] of [
+    ["a bad version", { version: "1.2", url: "u", size: 1, sha256: "b".repeat(64) }],
+    ["a missing url", { version: "1.2.0", size: 1, sha256: "b".repeat(64) }],
+    ["a bad hash", { version: "1.2.0", url: "u", size: 1, sha256: "xyz" }],
+    ["a zero size", { version: "1.2.0", url: "u", size: 0, sha256: "b".repeat(64) }],
+  ] as const) {
+    it(`reject ${label}`, () => {
+      assert.throws(() => validateRelease({ ...release, launchers: { "linux-x64": entry } }), ManifestError);
+    });
+  }
+
+  it("reject a key that is not a platform", () => {
+    assert.throws(() => validateRelease({ ...release, launchers: { "../x": withLaunchers.launchers["linux-x64"] } }), ManifestError);
+  });
+
+  it("launcherUpdateFor returns only a strictly newer build for this platform", () => {
+    assert.equal(launcherUpdateFor(withLaunchers, "linux-x64", "1.1.0")?.version, "1.2.0");
+    assert.equal(launcherUpdateFor(withLaunchers, "linux-x64", "1.2.0"), null);
+    assert.equal(launcherUpdateFor(withLaunchers, "linux-x64", "1.3.0"), null);
+    assert.equal(launcherUpdateFor(withLaunchers, "darwin-arm64", "1.1.0"), null);
+    assert.equal(launcherUpdateFor(release, "linux-x64", "1.1.0"), null);
   });
 });

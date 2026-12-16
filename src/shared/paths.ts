@@ -57,6 +57,10 @@ export function dataLayout(dataDir: string) {
     config: path.join(dataDir, "config.json"),
     /** one file per process: launcher.log, app.log. */
     logs: path.join(dataDir, "logs"),
+    /** app: verified launcher executables waiting for the launcher to swap them in. */
+    launcherStaging: path.join(dataDir, "launcher-staged"),
+    /** launcher: launcher versions it has already tried to swap to, so a bad file cannot loop. */
+    launcherUpdates: path.join(dataDir, "launcher-updates.json"),
     /** launcher: single-instance lock. */
     lock: path.join(dataDir, "nametag.lock"),
   };

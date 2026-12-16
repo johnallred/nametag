@@ -6,6 +6,7 @@
 // Kept small on purpose: this is the one component that doesn't update itself.
 
 import { mkdir } from "node:fs/promises";
+import { isSea } from "node:sea";
 import path from "node:path";
 import { assertWritable } from "../shared/fs.ts";
 import { createLogger, stdoutSink, type Logger } from "../shared/log.ts";
@@ -13,6 +14,7 @@ import { createFileSink } from "../shared/log-file.ts";
 import { dataLayout, resolveDataDir, type DataLayout } from "../shared/paths.ts";
 import { cleanUp } from "./cleanup.ts";
 import { acquireLock } from "./lock.ts";
+import { relaunch, swapInStagedLauncher, tidyAfterSelfUpdate } from "./self-update.ts";
 import { appModeTarget, createAppSpawner, runApp } from "./spawn.ts";
 import { isInstalled, loadLauncherState, readCurrent, writeCurrent, type LauncherState } from "./state.ts";
 import { Supervisor } from "./supervisor.ts";
@@ -49,6 +51,10 @@ async function main(): Promise<number | null> {
     log.error("no installed version found; reinstall nametag", { dataDir: layout.root });
     return 1;
   }
+  // Only a real single-executable launcher can replace itself; under plain node,
+  // process.execPath is node, which must never be overwritten.
+  const selfPath = isSea() ? process.execPath : null;
+  await tidyAfterSelfUpdate(layout, selfPath, LAUNCHER_VERSION, log);
   await cleanUp(layout, new Set([current, ...(state.previous ? [state.previous] : [])]), log);
 
   const supervisor = new Supervisor({
@@ -59,6 +65,23 @@ async function main(): Promise<number | null> {
     state,
     spawnApp: createAppSpawner(),
     ...readTimingOverrides(process.env),
+    ...(selfPath === null
+      ? {}
+      : {
+          onLauncherStaged: async (version: string) => {
+            const outcome = await swapInStagedLauncher({ layout, log, version, runningVersion: LAUNCHER_VERSION, target: selfPath });
+            if (!outcome.swapped) {
+              log.warn("ignoring staged launcher", { launcherVersion: version, problem: outcome.problem });
+              return;
+            }
+            log.info("launcher updated; restarting", { from: LAUNCHER_VERSION, to: version });
+            // Stop the app so it saves, free the lock so the new launcher can take it, then hand over.
+            await supervisor.stop();
+            lock.release();
+            relaunch(selfPath);
+            process.exit(0);
+          },
+        }),
   });
   log.info("launcher started", { dataDir: layout.root, appVersion: current });
   supervisor.start();
