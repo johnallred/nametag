@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { after, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { INITIAL_LAUNCHER_STATE, loadLauncherState, type LauncherState } from "../../src/launcher/state.ts";
@@ -83,6 +83,21 @@ describe("Supervisor", () => {
     assert.deepEqual(await loadLauncherState(layout, silent), { previous: "1.0.0", probation: null, badVersions: [] });
   });
 
+  it("logs how long the switch left no app running, once the new version reports healthy", async () => {
+    const lines: string[] = [];
+    const log = createLogger({ component: "test", sinks: [(line) => lines.push(line)] });
+    const { supervisor, has } = await setup({ "1.0.0": { stage: "1.1.0" }, "1.1.0": {} }, "1.0.0", { overrides: { log } });
+    supervisor.start();
+    await waitFor(has((event) => event.event === "start" && event.version === "1.1.0"));
+    await waitFor(() => lines.some((line) => line.includes("handoff complete")), 3000, "handoff log");
+
+    const handoff = lines.filter((line) => line.includes("handoff complete"));
+    assert.equal(handoff.length, 1);
+    const entry = JSON.parse(handoff[0] ?? "{}") as { appVersion?: string; downtimeMs?: number };
+    assert.equal(entry.appVersion, "1.1.0");
+    assert.ok(typeof entry.downtimeMs === "number" && entry.downtimeMs >= 0 && entry.downtimeMs < 5000, `downtimeMs was ${entry.downtimeMs}`);
+  });
+
   for (const [label, behaviour] of [
     ["crashes during probation", { crashAfterMs: 50 }],
     ["never reports healthy", { healthy: false }],
@@ -119,6 +134,28 @@ describe("Supervisor", () => {
     assert.deepEqual((await starts()).slice(0, 2), ["1.0.0", "1.0.0"]);
     assert.equal(await currentFile(), "1.0.0");
     assert.deepEqual(supervisor.state.badVersions, []);
+  });
+
+  it("rolls back a version that keeps crashing after probation, once a rollback target exists", async () => {
+    const { supervisor, starts, currentFile } = await setup({ "1.0.0": {}, "1.1.0": { crashAfterMs: 600 } }, "1.1.0", {
+      state: { previous: "1.0.0", probation: null, badVersions: [] },
+    });
+    supervisor.start();
+    await waitFor(async () => (await starts()).includes("1.0.0"), 8000, "crash-loop rollback");
+
+    assert.deepEqual((await starts()).slice(0, 4), ["1.1.0", "1.1.0", "1.1.0", "1.0.0"]);
+    assert.equal(await currentFile(), "1.0.0");
+    assert.deepEqual(supervisor.state.badVersions, ["1.1.0"]);
+  });
+
+  it("prunes versions older than the confirmed one, but never a newer staged one or the rollback target", async () => {
+    const { supervisor, layout } = await setup({ "0.9.0": {}, "1.0.0": {}, "1.1.0": {}, "1.2.0": {} }, "1.1.0", {
+      state: { previous: "1.0.0", probation: null, badVersions: [] },
+    });
+    supervisor.start();
+    await waitFor(async () => !(await readdir(layout.versions)).includes("0.9.0"), 3000, "prune");
+
+    assert.deepEqual((await readdir(layout.versions)).sort(), ["1.0.0", "1.1.0", "1.2.0"]);
   });
 
   it("kills an old version that ignores the shutdown request, then switches", async () => {

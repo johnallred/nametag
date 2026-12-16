@@ -43,7 +43,10 @@ async function runBuildApp(args: readonly string[]): Promise<void> {
   if (!values.version) {
     throw new Error("build app needs --version");
   }
-  const publicKey = values["public-key"] ? (await readFile(values["public-key"], "utf8")).trim() : undefined;
+  // Several keys, comma separated, so a new key can be trusted before it signs anything.
+  const keyFiles = values["public-key"]?.split(",").filter(Boolean) ?? [];
+  const keys = await Promise.all(keyFiles.map(async (file) => (await readFile(file, "utf8")).trim()));
+  const publicKey = keys.length > 0 ? keys.join(",") : undefined;
   if (!publicKey) {
     console.warn("warning: no --public-key; this build will not be able to update itself");
   }

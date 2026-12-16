@@ -24,10 +24,18 @@ describe("app state", () => {
     assert.deepEqual(await loadAppState(file, recordingLogger().log), { ticks: 41 });
   });
 
-  it("ignores unknown fields written by a newer version (rollback compatibility)", async () => {
+  it("keeps unknown fields written by a newer version (rollback compatibility)", async () => {
     const file = path.join(await makeTempDir(), "app-state.json");
     await writeFile(file, JSON.stringify({ ticks: 7, addedInV2: true }));
-    assert.deepEqual(await loadAppState(file, recordingLogger().log), { ticks: 7 });
+    assert.deepEqual(await loadAppState(file, recordingLogger().log), { ticks: 7, addedInV2: true });
+  });
+
+  it("writes unknown fields back, so a rolled-back version does not erase them", async () => {
+    const file = path.join(await makeTempDir(), "app-state.json");
+    await writeFile(file, JSON.stringify({ ticks: 7, addedInV2: { nested: [1, 2] } }));
+    const state = await loadAppState(file, recordingLogger().log);
+    await saveAppState(file, { ...state, ticks: 8 });
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { ticks: 8, addedInV2: { nested: [1, 2] } });
   });
 
   for (const [label, content] of [

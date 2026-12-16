@@ -12,12 +12,20 @@ const { values } = parseArgs({
     // Loopback by default: exposing the server is a deliberate act, normally
     // behind a TLS-terminating proxy.
     host: { type: "string", default: "127.0.0.1" },
+    // Seconds a CDN or browser may reuse the manifest; 0 keeps it always fresh.
+    "manifest-max-age": { type: "string", default: "0" },
   },
 });
 
 const port = Number(values.port);
 if (!Number.isInteger(port) || port < 0 || port > 65535) {
   console.error(`invalid --port "${values.port}"`);
+  process.exit(2);
+}
+
+const manifestMaxAge = Number(values["manifest-max-age"]);
+if (!Number.isInteger(manifestMaxAge) || manifestMaxAge < 0) {
+  console.error(`invalid --manifest-max-age "${values["manifest-max-age"]}"`);
   process.exit(2);
 }
 
@@ -29,7 +37,7 @@ if (!statSync(values.root, { throwIfNoEntry: false })?.isDirectory()) {
 }
 
 const log = createLogger({ component: "server" });
-const server = createUpdateServer({ root: values.root, log });
+const server = createUpdateServer({ root: values.root, log, manifestMaxAgeSeconds: manifestMaxAge });
 
 server.listen(port, values.host, () => {
   log.info("listening", { root: values.root, address: server.address() });

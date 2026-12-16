@@ -7,10 +7,11 @@
 //                   [--layout versioned|flat]
 //   release refresh [--root <dir>] [--key <file> | NAMETAG_SIGNING_KEY=<base64>]
 //                   [--valid-days 30]
+//   release verify  [--root <dir>] --public-key <file>
 
 import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
-import { keygen, publish, refresh } from "./commands.ts";
+import { keygen, publish, refresh, verify } from "./commands.ts";
 
 const USAGE = `usage:
   release keygen  [--out <dir>]
@@ -18,7 +19,8 @@ const USAGE = `usage:
                   [--key <file> | env NAMETAG_SIGNING_KEY]
                   [--channel <name>] [--min-launcher <x.y.z>] [--valid-days <n>]
                   [--layout versioned|flat]
-  release refresh [--root <dir>] [--key <file> | env NAMETAG_SIGNING_KEY] [--valid-days <n>]`;
+  release refresh [--root <dir>] [--key <file> | env NAMETAG_SIGNING_KEY] [--valid-days <n>]
+  release verify  [--root <dir>] --public-key <file>`;
 
 class UsageError extends Error {}
 
@@ -31,6 +33,8 @@ async function main(argv: readonly string[]): Promise<void> {
       return runPublish(rest);
     case "refresh":
       return runRefresh(rest);
+    case "verify":
+      return runVerify(rest);
     default:
       throw new UsageError(command === undefined ? "missing command" : `unknown command "${command}"`);
   }
@@ -50,15 +54,31 @@ async function runRefresh(args: readonly string[]): Promise<void> {
     options: {
       root: { type: "string", default: "releases" },
       key: { type: "string" },
+      rollout: { type: "string" },
+      channel: { type: "string", default: "stable" },
       "valid-days": { type: "string", default: "30" },
     },
   });
   const release = await refresh({
     root: values.root,
     privateKey: await loadPrivateKey(values.key),
+    ...(values.rollout === undefined ? {} : { rolloutPercent: Number(values.rollout) }),
+    channel: values.channel,
     validDays: Number(values["valid-days"]),
   });
   console.log(`refreshed ${release.version} in ${values.root} (now expires ${release.expiresAt})`);
+}
+
+async function runVerify(args: readonly string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: [...args],
+    options: { root: { type: "string", default: "releases" }, "public-key": { type: "string" } },
+  });
+  if (!values["public-key"]) {
+    throw new UsageError("verify needs --public-key <file>");
+  }
+  const release = await verify({ root: values.root, publicKey: (await readFile(values["public-key"], "utf8")).trim() });
+  console.log(`ok: ${release.version} (${release.channel}), sha256 ${release.artifact.sha256.slice(0, 12)}, expires ${release.expiresAt}`);
 }
 
 async function runPublish(args: readonly string[]): Promise<void> {
@@ -70,6 +90,9 @@ async function runPublish(args: readonly string[]): Promise<void> {
       root: { type: "string", default: "releases" },
       key: { type: "string" },
       channel: { type: "string", default: "stable" },
+      rollout: { type: "string" },
+      "min-version": { type: "string" },
+      target: { type: "string", multiple: true },
       "min-launcher": { type: "string", default: "1.0.0" },
       "valid-days": { type: "string", default: "30" },
       layout: { type: "string", default: "versioned" },
@@ -89,7 +112,12 @@ async function runPublish(args: readonly string[]): Promise<void> {
     root: values.root,
     channel: values.channel,
     minLauncherVersion: values["min-launcher"],
+    ...(values["min-version"] === undefined ? {} : { minVersion: values["min-version"] }),
+    ...(values.target === undefined
+      ? {}
+      : { targets: Object.fromEntries(values.target.map((pair) => pair.split("=", 2) as [string, string])) }),
     layout: values.layout,
+    ...(values.rollout === undefined ? {} : { rolloutPercent: Number(values.rollout) }),
     validDays: Number(values["valid-days"]),
   });
   console.log(`published ${release.version} to ${values.root} (sha256 ${release.artifact.sha256}, expires ${release.expiresAt})`);

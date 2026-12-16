@@ -1,7 +1,7 @@
 // The release manifest: its shape, how it's signed and verified, and the rules
 // a client applies before acting on it. See DESIGN.md#manifest and ADR-0004.
 
-import type { KeyObject } from "node:crypto";
+import { createHash, type KeyObject } from "node:crypto";
 import { compareVersions, isValidVersion } from "./semver.ts";
 import { signBytes, verifyBytes } from "./signing.ts";
 
@@ -23,6 +23,12 @@ export interface Release {
   /** Oldest launcher able to run this release (ADR-0002). */
   readonly minLauncherVersion: string;
   readonly artifact: Artifact;
+  /** 0 to 100. Absent means everyone. Part of the signed bytes, so a server cannot change it. */
+  readonly rolloutPercent?: number;
+  /** Clients older than this must take this release and ignore holds such as a pin. */
+  readonly minVersion?: string;
+  /** Per-platform builds, keyed like "darwin-arm64". Absent means `artifact` is for everyone. */
+  readonly artifacts?: Readonly<Record<string, Artifact>>;
 }
 
 /**
@@ -77,13 +83,27 @@ export interface InstallContext {
   readonly channel: string;
   /** Versions this client has rolled back from (ADR-0006). */
   readonly badVersions: ReadonlySet<string>;
+  /** Random per-install ID; picks this client's rollout bucket. */
+  readonly clientId: string;
+  /** Never install anything newer than this. Absent means no pin. */
+  readonly pinnedVersion?: string;
+  /** This machine's platform and CPU, e.g. "linux-x64". */
+  readonly platformKey: string;
   readonly now: Date;
 }
 
-export type RejectionReason = "expired" | "wrong-channel" | "not-newer" | "known-bad" | "launcher-too-old";
+export type RejectionReason =
+  | "expired"
+  | "wrong-channel"
+  | "not-in-rollout"
+  | "not-newer"
+  | "known-bad"
+  | "pinned"
+  | "launcher-too-old"
+  | "no-artifact-for-platform";
 
 export type Decision =
-  | { readonly accepted: true }
+  | { readonly accepted: true; readonly mandatory: boolean }
   | { readonly accepted: false; readonly reason: RejectionReason; readonly detail: string };
 
 /** Decides whether a verified release should be installed on this client. */
@@ -96,6 +116,11 @@ export function evaluateRelease(release: Release, context: InstallContext): Deci
   if (release.channel !== context.channel) {
     return reject("wrong-channel", `release is for channel "${release.channel}", client is on "${context.channel}"`);
   }
+  // Staged rollout: the same client always lands in the same bucket for a
+  // given version, so raising the percentage only ever adds clients.
+  if (release.rolloutPercent !== undefined && bucketFor(context.clientId, release.version) >= release.rolloutPercent) {
+    return reject("not-in-rollout", `client bucket is outside the ${release.rolloutPercent}% rollout of ${release.version}`);
+  }
   // Anti-rollback: only strictly newer versions, so an old signed manifest
   // can't be used to push clients back onto a vulnerable version.
   if (compareVersions(release.version, context.installedVersion) <= 0) {
@@ -104,17 +129,35 @@ export function evaluateRelease(release: Release, context: InstallContext): Deci
   if (context.badVersions.has(release.version)) {
     return reject("known-bad", `release ${release.version} previously failed its health check here`);
   }
+  // A pin only holds a client back. It never forces a downgrade, because
+  // not-newer above already refuses anything at or below the installed version.
+  // Mandatory means this client is below the floor the publisher set. Holds
+  // like a pin do not apply, but expiry, signature, newer-only and known-bad
+  // above still do.
+  const mandatory = release.minVersion !== undefined && compareVersions(context.installedVersion, release.minVersion) < 0;
+  if (!mandatory && context.pinnedVersion !== undefined && compareVersions(release.version, context.pinnedVersion) > 0) {
+    return reject("pinned", `release ${release.version} is newer than the pinned version ${context.pinnedVersion}`);
+  }
   if (compareVersions(context.launcherVersion, release.minLauncherVersion) < 0) {
     return reject(
       "launcher-too-old",
       `release ${release.version} needs launcher ${release.minLauncherVersion}, this is ${context.launcherVersion}; manual update required`,
     );
   }
-  return { accepted: true };
+  if (release.artifacts !== undefined && release.artifacts[context.platformKey] === undefined) {
+    return reject("no-artifact-for-platform", `release ${release.version} has no build for ${context.platformKey}`);
+  }
+  return { accepted: true, mandatory };
 }
 
 function reject(reason: RejectionReason, detail: string): Decision {
   return { accepted: false, reason, detail };
+}
+
+/** A stable number from 0 to 99 for this client and version: the first 4 bytes of a SHA-256, modulo 100. */
+export function bucketFor(clientId: string, version: string): number {
+  const digest = createHash("sha256").update(`${clientId}:${version}`).digest();
+  return digest.readUInt32BE(0) % 100;
 }
 
 // --- Validation -------------------------------------------------------------
@@ -135,6 +178,13 @@ export function validateRelease(value: unknown): Release {
     throw new ManifestError("release.artifact must be an object");
   }
 
+  const rolloutPercent = value.rolloutPercent;
+  if (rolloutPercent !== undefined && (typeof rolloutPercent !== "number" || !Number.isInteger(rolloutPercent) || rolloutPercent < 0 || rolloutPercent > 100)) {
+    throw new ManifestError("release.rolloutPercent must be an integer from 0 to 100");
+  }
+  const minVersion = value.minVersion === undefined ? undefined : requireVersion(value, "minVersion");
+
+  const artifacts = readArtifacts(value.artifacts);
   const release: Release = {
     version: requireVersion(value, "version"),
     channel: requireNonEmptyString(value, "channel"),
@@ -146,7 +196,14 @@ export function validateRelease(value: unknown): Release {
       size: requireSize(artifact),
       sha256: requireSha256(artifact),
     },
+    // Unknown fields are dropped, so a field only survives if it is copied here.
+    ...(rolloutPercent === undefined ? {} : { rolloutPercent }),
+    ...(minVersion === undefined ? {} : { minVersion }),
+    ...(artifacts === undefined ? {} : { artifacts }),
   };
+  if (minVersion !== undefined && compareVersions(minVersion, release.version) > 0) {
+    throw new ManifestError("release.minVersion must not be newer than release.version");
+  }
 
   if (Date.parse(release.expiresAt) <= Date.parse(release.publishedAt)) {
     throw new ManifestError("release.expiresAt must be after release.publishedAt");
@@ -156,6 +213,24 @@ export function validateRelease(value: unknown): Release {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Each entry is validated exactly like `artifact`: size, hash and a URL, nothing else. */
+function readArtifacts(value: unknown): Record<string, Artifact> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw new ManifestError("release.artifacts must be an object");
+  }
+  const result: Record<string, Artifact> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!/^[a-z0-9]+-[a-z0-9]+$/.test(key) || !isRecord(entry)) {
+      throw new ManifestError(`release.artifacts["${key}"] must be an object under a key like "linux-x64"`);
+    }
+    result[key] = { url: requireNonEmptyString(entry, "url", `artifacts.${key}.url`), size: requireSize(entry), sha256: requireSha256(entry) };
+  }
+  return result;
 }
 
 function requireNonEmptyString(record: Record<string, unknown>, key: string, label = key): string {

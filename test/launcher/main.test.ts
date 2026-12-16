@@ -34,6 +34,17 @@ describe("launcher entry point", () => {
     });
   });
 
+  it("exits 1 with a clear message when the data folder cannot be used", async () => {
+    const dir = await makeTempDir();
+    const file = path.join(dir, "file-in-the-way");
+    await writeFile(file, "");
+    await assert.rejects(run(process.execPath, [LAUNCHER], { env: { ...process.env, NAMETAG_DATA_DIR: file } }), (error: { code?: number; stderr?: string }) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr ?? "", /data folder .* is not writable/);
+      return true;
+    });
+  });
+
   it(
     "runs the app, refuses a second launcher, and stops the app gracefully",
     { skip: process.platform === "win32" && "stopping the launcher relies on SIGTERM" },

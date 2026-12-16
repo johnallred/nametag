@@ -3,7 +3,8 @@
 // See DESIGN.md#atomicity-what-happens-if-we-crash-at-each-step.
 
 import { randomBytes } from "node:crypto";
-import { rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 export interface WriteOptions {
@@ -51,4 +52,31 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
       await sleep(20 * attempt);
     }
   }
+}
+
+/**
+ * Replaces `target` with `replacement` even when `target` is a running
+ * executable. Windows will not overwrite a file that is in use, but it will
+ * rename one, so the old file is moved aside first. The caller deletes the
+ * `.old` file on its next start.
+ */
+export async function replaceRunningFile(target: string, replacement: string): Promise<void> {
+  const aside = `${target}.old`;
+  await rm(aside, { force: true });
+  await renameWithRetry(target, aside);
+  try {
+    await renameWithRetry(replacement, target);
+  } catch (error) {
+    // Put the original back so `target` always exists.
+    await renameWithRetry(aside, target);
+    throw error;
+  }
+}
+
+/** Throws if files cannot be created in `dir`. A probe file is the only check that tells the truth on every OS. */
+export async function assertWritable(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  const probe = path.join(dir, `.write-test-${process.pid}`);
+  await writeFile(probe, "");
+  await rm(probe, { force: true });
 }

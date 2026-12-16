@@ -10,14 +10,16 @@ describe("acquireLock", () => {
   it("is exclusive until released", async () => {
     const file = path.join(await makeTempDir(), "nametag.lock");
     const lock = await acquireLock(file);
-    assert.ok(lock);
+    assert.equal(lock.held, true);
+    if (!lock.held) throw new Error("unreachable");
     assert.equal((await readFile(file, "utf8")).trim(), String(process.pid));
-    assert.equal(await acquireLock(file), null, "a second holder is refused");
+    const second = await acquireLock(file);
+    assert.deepEqual(second, { held: false, holderPid: process.pid }, "a second holder is refused and told who holds it");
 
     lock.release();
     const again = await acquireLock(file);
-    assert.ok(again, "free again after release");
-    again.release();
+    assert.equal(again.held, true, "free again after release");
+    if (again.held) again.release();
   });
 
   it("takes over a lock left by a process that no longer exists", async () => {
@@ -27,7 +29,8 @@ describe("acquireLock", () => {
     await writeFile(file, `${deadPid}\n`);
 
     const lock = await acquireLock(file);
-    assert.ok(lock);
+    assert.equal(lock.held, true);
+    if (!lock.held) throw new Error("unreachable");
     lock.release();
   });
 
@@ -35,14 +38,16 @@ describe("acquireLock", () => {
     const file = path.join(await makeTempDir(), "nametag.lock");
     await writeFile(file, "not a pid");
     const lock = await acquireLock(file);
-    assert.ok(lock);
+    assert.equal(lock.held, true);
+    if (!lock.held) throw new Error("unreachable");
     lock.release();
   });
 
   it("release() leaves a lock alone that someone else now holds", async () => {
     const file = path.join(await makeTempDir(), "nametag.lock");
     const lock = await acquireLock(file);
-    assert.ok(lock);
+    assert.equal(lock.held, true);
+    if (!lock.held) throw new Error("unreachable");
     await writeFile(file, "1\n"); // As if another launcher took over.
     lock.release();
     assert.equal(await readFile(file, "utf8"), "1\n");

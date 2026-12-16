@@ -17,7 +17,12 @@ import type { Logger } from "../shared/log.ts";
 import type { DataLayout } from "../shared/paths.ts";
 import { compareVersions, isValidVersion } from "../shared/semver.ts";
 import type { SpawnApp } from "./spawn.ts";
+import { pruneOldVersions } from "./cleanup.ts";
 import { appPathFor, isInstalled, saveLauncherState, writeCurrent, type LauncherState } from "./state.ts";
+
+/** This many unexpected exits inside the window means the version is bad, not unlucky. */
+const CRASH_LOOP_LIMIT = 3;
+const CRASH_WINDOW_MS = 5 * 60_000;
 
 export interface SupervisorOptions {
   readonly layout: DataLayout;
@@ -56,8 +61,12 @@ export class Supervisor {
   #state: LauncherState;
   #current: string;
   #instance: Instance | null = null;
+  /** When the old app finished stopping during a switch; null outside a switch. */
+  #stoppedAt: number | null = null;
   #restartTimer: NodeJS.Timeout | undefined;
   #consecutiveCrashes = 0;
+  /** Timestamps of recent unexpected exits, for crash-loop detection. */
+  #crashTimes: number[] = [];
   #switching = false;
   #stopped = false;
 
@@ -159,6 +168,11 @@ export class Supervisor {
       if (!instance.healthy) {
         instance.healthy = true;
         this.#options.log.info("app healthy", { appVersion: instance.version });
+        if (this.#stoppedAt !== null) {
+          const downtimeMs = Date.now() - this.#stoppedAt;
+          this.#stoppedAt = null;
+          this.#options.log.info("handoff complete", { appVersion: instance.version, downtimeMs });
+        }
       }
     } else if (typed?.type === "staged" && typeof typed.version === "string") {
       this.#onStaged(instance, typed.version).catch((error: unknown) => {
@@ -200,6 +214,7 @@ export class Supervisor {
       this.#current = next;
       log.info("switching version", { from, to: next });
       await this.#stopInstance(instance);
+      this.#stoppedAt = Date.now();
     } finally {
       this.#switching = false;
     }
@@ -220,6 +235,10 @@ export class Supervisor {
         this.#options.log.error("could not record confirmation", { error });
       });
     }
+    // The app is running, so only prune what cannot be in use: versions older than this one,
+    // other than the rollback target.
+    const keep = new Set([this.#current, ...(this.#state.previous ? [this.#state.previous] : [])]);
+    await pruneOldVersions(this.#options.layout, this.#current, keep, this.#options.log);
   }
 
   #fail(instance: Instance, reason: string): void {
@@ -264,6 +283,7 @@ export class Supervisor {
       log.error("could not record rollback on disk", { error });
     }
     this.#current = target;
+    this.#crashTimes = [];
     if (!this.#stopped) {
       this.#launch(target, null);
     }
@@ -271,6 +291,12 @@ export class Supervisor {
 
   #scheduleRestart(instance: Instance, failure: string): void {
     const { log, restartBaseMs, restartMaxMs } = this.#options;
+    const now = Date.now();
+    this.#crashTimes = [...this.#crashTimes.filter((t) => now - t < CRASH_WINDOW_MS), now];
+    if (this.#crashTimes.length >= CRASH_LOOP_LIMIT && this.#state.previous !== null) {
+      void this.#rollBack(instance.version, this.#state.previous, "crash loop");
+      return;
+    }
     this.#consecutiveCrashes = instance.passedProbation ? 1 : this.#consecutiveCrashes + 1;
     const delayMs = Math.min(restartMaxMs, restartBaseMs * 2 ** (this.#consecutiveCrashes - 1));
     log.error("app stopped unexpectedly; restarting", {

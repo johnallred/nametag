@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  bucketFor,
   createSignedManifest,
   evaluateRelease,
   ManifestError,
@@ -77,7 +78,7 @@ describe("signed manifests", () => {
 
 describe("validateRelease", () => {
   it("ignores unknown fields so future manifests stay readable", () => {
-    assert.deepEqual(validateRelease(withChanges({ rolloutPercent: 10 })), release);
+    assert.deepEqual(validateRelease(withChanges({ someFutureField: 10 })), release);
   });
 
   const invalid: Array<[string, Record<string, unknown>, RegExp]> = [
@@ -110,11 +111,13 @@ describe("evaluateRelease", () => {
     launcherVersion: "1.0.0",
     channel: "stable",
     badVersions: new Set(),
+    clientId: "client-1",
+    platformKey: "linux-x64",
     now: new Date("2026-11-20T00:00:00Z"),
   };
 
   it("accepts a fresh, newer release on the right channel", () => {
-    assert.deepEqual(evaluateRelease(release, context), { accepted: true });
+    assert.deepEqual(evaluateRelease(release, context), { accepted: true, mandatory: false });
   });
 
   const rejections: Array<[string, Partial<InstallContext>, Partial<Release>, string]> = [
@@ -140,5 +143,153 @@ describe("evaluateRelease", () => {
       now: new Date("2027-01-01T00:00:00Z"),
     });
     assert.equal(!decision.accepted && decision.reason, "expired");
+  });
+});
+
+describe("staged rollout", () => {
+  const ids = Array.from({ length: 1000 }, (_, i) => `client-${i}`);
+  const context = (clientId: string): InstallContext => ({
+    installedVersion: "1.3.0",
+    launcherVersion: "1.0.0",
+    channel: "stable",
+    badVersions: new Set(),
+    clientId,
+    platformKey: "linux-x64",
+    now: new Date("2026-11-20T00:00:00Z"),
+  });
+  const accepted = (percent: number) => ids.filter((id) => evaluateRelease({ ...release, rolloutPercent: percent }, context(id)).accepted);
+
+  it("puts roughly the requested share of clients in the rollout", () => {
+    const share = accepted(30).length / ids.length;
+    assert.ok(share > 0.25 && share < 0.35, `share was ${share}`);
+  });
+
+  it("only ever adds clients as the percentage rises", () => {
+    const at60 = new Set(accepted(60));
+    for (const id of accepted(30)) {
+      assert.ok(at60.has(id), `${id} dropped out when the rollout widened`);
+    }
+  });
+
+  it("accepts nobody at 0 percent and everybody at 100", () => {
+    assert.equal(accepted(0).length, 0);
+    assert.equal(accepted(100).length, ids.length);
+  });
+
+  it("is stable for a given client and version, and differs between versions", () => {
+    assert.equal(bucketFor("a", "1.4.0"), bucketFor("a", "1.4.0"));
+    assert.ok(ids.some((id) => bucketFor(id, "1.4.0") !== bucketFor(id, "1.5.0")));
+  });
+
+  it("reports not-in-rollout as the reason", () => {
+    const outside = ids.find((id) => bucketFor(id, release.version) >= 10) as string;
+    const decision = evaluateRelease({ ...release, rolloutPercent: 10 }, context(outside));
+    assert.equal(decision.accepted === false && decision.reason, "not-in-rollout");
+  });
+
+  it("survives validation and signing, and rejects out-of-range values", () => {
+    assert.equal(validateRelease({ ...release, rolloutPercent: 40 }).rolloutPercent, 40);
+    assert.throws(() => validateRelease({ ...release, rolloutPercent: 101 }), /rolloutPercent/);
+    assert.throws(() => validateRelease({ ...release, rolloutPercent: 1.5 }), /rolloutPercent/);
+  });
+});
+
+describe("pinned version", () => {
+  const context = (pinnedVersion: string): InstallContext => ({
+    installedVersion: "1.3.0",
+    launcherVersion: "1.0.0",
+    channel: "stable",
+    badVersions: new Set(),
+    clientId: "client-a",
+    platformKey: "linux-x64",
+    pinnedVersion,
+    now: new Date("2026-11-20T00:00:00Z"),
+  });
+
+  it("holds a client back from anything newer than the pin", () => {
+    const decision = evaluateRelease(release, context("1.3.5"));
+    assert.equal(decision.accepted === false && decision.reason, "pinned");
+  });
+
+  it("still allows a release at or below the pin", () => {
+    assert.deepEqual(evaluateRelease(release, context("1.4.0")), { accepted: true, mandatory: false });
+    assert.deepEqual(evaluateRelease(release, context("1.9.0")), { accepted: true, mandatory: false });
+  });
+
+  it("never forces a downgrade: an installed version above the pin stays put", () => {
+    const decision = evaluateRelease(release, { ...context("1.0.0"), installedVersion: "1.5.0" });
+    assert.equal(decision.accepted === false && decision.reason, "not-newer");
+  });
+});
+
+describe("mandatory update (minVersion)", () => {
+  const context = (overrides: Partial<InstallContext> = {}): InstallContext => ({
+    installedVersion: "1.3.0",
+    launcherVersion: "1.0.0",
+    channel: "stable",
+    badVersions: new Set(),
+    clientId: "client-1",
+    platformKey: "linux-x64",
+    pinnedVersion: "1.3.0",
+    now: new Date("2026-11-20T00:00:00Z"),
+    ...overrides,
+  });
+  const reason = (decision: ReturnType<typeof evaluateRelease>) => (decision.accepted ? "accepted" : decision.reason);
+
+  it("holds a pinned client back from an ordinary release but not from a mandatory one", () => {
+    assert.equal(reason(evaluateRelease(release, context())), "pinned");
+    assert.deepEqual(evaluateRelease({ ...release, minVersion: "1.4.0" }, context()), { accepted: true, mandatory: true });
+  });
+
+  it("is not mandatory for a client already at the floor", () => {
+    assert.deepEqual(
+      evaluateRelease({ ...release, minVersion: "1.4.0" }, context({ installedVersion: "1.4.0", version: undefined } as never)),
+      { accepted: false, reason: "not-newer", detail: "release 1.4.0 is not newer than installed 1.4.0" },
+    );
+  });
+
+  it("still rejects an expired mandatory release", () => {
+    assert.equal(reason(evaluateRelease({ ...release, minVersion: "1.4.0" }, context({ now: new Date("2026-12-18T12:00:00Z") }))), "expired");
+  });
+
+  it("still rejects a mandatory release this client already rolled back from", () => {
+    assert.equal(reason(evaluateRelease({ ...release, minVersion: "1.4.0" }, context({ badVersions: new Set(["1.4.0"]) }))), "known-bad");
+  });
+
+  it("is kept by validation, and may not be newer than the release itself", () => {
+    assert.equal(validateRelease({ ...release, minVersion: "1.4.0" }).minVersion, "1.4.0");
+    assert.throws(() => validateRelease({ ...release, minVersion: "1.5.0" }), /minVersion must not be newer/);
+  });
+});
+
+describe("per-platform artifacts", () => {
+  const entry = { url: "artifacts/1.4.0/linux-x64/app.cjs", size: 10, sha256: "a".repeat(64) };
+  const context: InstallContext = {
+    installedVersion: "1.3.0",
+    launcherVersion: "1.0.0",
+    channel: "stable",
+    badVersions: new Set(),
+    clientId: "client-1",
+    platformKey: "linux-x64",
+    now: new Date("2026-11-20T00:00:00Z"),
+  };
+
+  it("accepts a manifest with only `artifact` on any platform", () => {
+    assert.deepEqual(evaluateRelease(release, { ...context, platformKey: "plan9-mips" }), { accepted: true, mandatory: false });
+  });
+
+  it("accepts a release that has a build for this platform", () => {
+    assert.deepEqual(evaluateRelease({ ...release, artifacts: { "linux-x64": entry } }, context), { accepted: true, mandatory: false });
+  });
+
+  it("rejects a release with no build for this platform", () => {
+    const decision = evaluateRelease({ ...release, artifacts: { "win32-x64": entry } }, context);
+    assert.equal(decision.accepted === false && decision.reason, "no-artifact-for-platform");
+  });
+
+  it("keeps validated entries and rejects malformed ones", () => {
+    assert.deepEqual(validateRelease({ ...release, artifacts: { "linux-x64": entry } }).artifacts, { "linux-x64": entry });
+    assert.throws(() => validateRelease({ ...release, artifacts: { "linux-x64": { ...entry, sha256: "nope" } } }), ManifestError);
+    assert.throws(() => validateRelease({ ...release, artifacts: { "../etc": entry } }), /under a key like/);
   });
 });
