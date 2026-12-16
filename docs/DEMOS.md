@@ -4,6 +4,50 @@ Every feature in nametag can be run and watched on your own machine, with a loca
 
 These demos assume macOS or Linux (they use `pkill`, `chmod` and `tail -F`). The helper files are in [demo-kit/](../demo-kit/); nothing in them ships in the product.
 
+## Contents
+
+- [Setup, once](#setup-once)
+
+**Start here: the basics**
+
+- [A. See it run: install, then update](#a-see-it-run-install-then-update)
+- [B. State survives an update](#b-state-survives-an-update)
+- [C. Run it without the launcher](#c-run-it-without-the-launcher)
+- [D. Change a setting with config.json](#d-change-a-setting-with-configjson)
+
+**Demos 1 to 12**
+
+- [1. Roll back a crash loop](#1-roll-back-a-crash-loop)
+- [2. Survive an interrupted download](#2-survive-an-interrupted-download)
+- [3. Reject a bad signature](#3-reject-a-bad-signature)
+- [4. Replace a file that is in use (Windows behavior)](#4-replace-a-file-that-is-in-use-windows-behavior)
+- [5. Retry with backoff](#5-retry-with-backoff)
+- [6. Download progress](#6-download-progress)
+- [7. Staged rollout](#7-staged-rollout)
+- [8. Release channels](#8-release-channels)
+- [9. Pin a version (kill switch)](#9-pin-a-version-kill-switch)
+- [10. Mandatory update beats a pin](#10-mandatory-update-beats-a-pin)
+- [11. Resume a download](#11-resume-a-download)
+- [12. Cheap polling with ETag and 304](#12-cheap-polling-with-etag-and-304)
+
+**Demos 13 to 25**
+
+- [13. Spread the load with jitter](#13-spread-the-load-with-jitter)
+- [14. Wait until the app is idle](#14-wait-until-the-app-is-idle)
+- [15. Different builds per platform](#15-different-builds-per-platform)
+- [16. Fail clearly when the data folder is not writable](#16-fail-clearly-when-the-data-folder-is-not-writable)
+- [17. One launcher per install](#17-one-launcher-per-install)
+- [18. Offline, then back online](#18-offline-then-back-online)
+- [19. Keep fields a newer version added](#19-keep-fields-a-newer-version-added)
+- [20. Clean up old versions](#20-clean-up-old-versions)
+- [21. Graceful shutdown](#21-graceful-shutdown)
+- [22. A verify command for CI](#22-a-verify-command-for-ci)
+- [23. Fleet stats](#23-fleet-stats)
+- [24. How much load can the server take](#24-how-much-load-can-the-server-take)
+- [25. The launcher updates itself](#25-the-launcher-updates-itself)
+
+- [Not shown live](#not-shown-live)
+
 ## Setup, once
 
 ```sh
