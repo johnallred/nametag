@@ -269,3 +269,4 @@ so a failed update on a client machine can be reconstructed from its logs alone.
 4. [Ed25519-signed manifest](docs/adr/0004-signed-manifest.md)
 5. [Update logic lives in the app, not the launcher](docs/adr/0005-app-side-updater.md)
 6. [Health check and automatic rollback](docs/adr/0006-health-check-and-rollback.md)
+7. [Launcher self-update](docs/adr/0007-launcher-self-update.md)

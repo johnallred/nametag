@@ -136,6 +136,10 @@ function createUpdater(config: AppConfig, layout: DataLayout, log: Logger, clien
     onStaged: (version) => {
       void sendStagedWhenSafe(version, layout, log, config.maxDeferMs);
     },
+    onLauncherStaged: (version) => {
+      // Swapping the launcher restarts the app, so wait for the same safe moment as an app update.
+      void sendLauncherStagedWhenSafe(version, layout, log, config.maxDeferMs);
+    },
   });
 }
 
@@ -149,6 +153,20 @@ async function sendStagedWhenSafe(version: string, layout: DataLayout, log: Logg
   });
   if (send) {
     const message: AppMessage = { type: "staged", version };
+    process.send?.(message);
+  }
+}
+
+/** Tells the launcher about a staged launcher once the app is idle, or after `maxDeferMs` regardless. */
+async function sendLauncherStagedWhenSafe(version: string, layout: DataLayout, log: Logger, maxDeferMs: number): Promise<void> {
+  const send = await waitUntilSafe({
+    isSafe: () => isSafeToRestart(layout),
+    maxDeferMs,
+    signal: shutdownSignal.signal,
+    onDeferred: () => log.info("deferring launcher update; app is busy", { launcherVersion: version, maxDeferMs }),
+  });
+  if (send) {
+    const message: AppMessage = { type: "launcher-staged", version };
     process.send?.(message);
   }
 }

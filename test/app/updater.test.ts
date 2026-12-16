@@ -683,3 +683,109 @@ describe("Updater client identification", () => {
     assert.doesNotMatch(headers?.get("user-agent") ?? "", /^nametag\//);
   });
 });
+
+describe("Updater launcher self-update", () => {
+  async function setup(options: { appVersion?: string; launcherVersion?: string; withCallback?: boolean } = {}) {
+    const { appVersion = "1.1.0", launcherVersion = "1.1.0", withCallback = true } = options;
+    const server = await startReleaseServer();
+    after(() => server.close());
+    const dir = await makeTempDir();
+    const app = path.join(dir, "app.cjs");
+    const launcher = path.join(dir, "nametag");
+    await writeFile(app, "app build");
+    await writeFile(launcher, "launcher 1.2.0 bytes");
+    await publish({
+      artifactPath: app,
+      version: appVersion,
+      privateKey: server.keys.privateKey,
+      root: server.root,
+      launcherTargets: { "linux-x64": launcher },
+      launcherVersion: "1.2.0",
+    });
+    const layout = dataLayout(await makeTempDir());
+    const offered: string[] = [];
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.1.0",
+      launcherVersion,
+      badVersions: new Set(),
+      layout,
+      log: silentLogger,
+      pollIntervalMs: 60_000,
+      platformKey: "linux-x64",
+      onStaged: () => {},
+      ...(withCallback ? { onLauncherStaged: (version: string) => void offered.push(version) } : {}),
+    });
+    after(() => updater.stop());
+    const stagedFile = path.join(layout.launcherStaging, "launcher-1.2.0");
+    return { server, updater, layout, offered, stagedFile };
+  }
+
+  it("stages a newer launcher and offers it once, even when the app itself has no update", async () => {
+    const { updater, offered, stagedFile } = await setup({ appVersion: "1.1.0" });
+    const outcome = await updater.checkNow();
+
+    assert.equal(outcome.status === "no-update" && outcome.reason, "not-newer");
+    assert.equal(await readFile(stagedFile, "utf8"), "launcher 1.2.0 bytes");
+    assert.deepEqual(offered, ["1.2.0"]);
+
+    await updater.checkNow(); // a second poll must not offer it again
+    assert.deepEqual(offered, ["1.2.0"]);
+  });
+
+  it("does nothing when the running launcher is already that version or newer", async () => {
+    const { updater, offered, layout } = await setup({ launcherVersion: "1.2.0" });
+    await updater.checkNow();
+    assert.deepEqual(offered, []);
+    assert.deepEqual(await readdir(layout.launcherStaging).catch(() => []), []);
+  });
+
+  it("does nothing when the app does not stage launchers", async () => {
+    const { updater, layout } = await setup({ withCallback: false });
+    await updater.checkNow();
+    assert.deepEqual(await readdir(layout.launcherStaging).catch(() => []), []);
+  });
+
+  it("does not stage a launcher from an expired manifest", async () => {
+    const { server, offered } = await setup({});
+    const layout = dataLayout(await makeTempDir());
+    const expired = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "x",
+      installedVersion: "1.1.0",
+      launcherVersion: "1.1.0",
+      badVersions: new Set(),
+      layout,
+      log: silentLogger,
+      pollIntervalMs: 60_000,
+      platformKey: "linux-x64",
+      now: () => new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
+      onStaged: () => {},
+      onLauncherStaged: (version) => void offered.push(version),
+    });
+    after(() => expired.stop());
+    await expired.checkNow();
+    assert.deepEqual(offered, []);
+    assert.deepEqual(await readdir(layout.launcherStaging).catch(() => []), []);
+  });
+
+  it("stages a launcher first, so a release that needs it is accepted on the next poll", async () => {
+    const { updater, offered } = await setup({ appVersion: "1.2.0" });
+    const outcome = await updater.checkNow();
+    assert.equal(outcome.status, "staged");
+    assert.deepEqual(offered, ["1.2.0"]);
+  });
+
+  it("never fails the app update when the launcher download is corrupt", async () => {
+    const { server, updater, offered, stagedFile } = await setup({ appVersion: "1.2.0" });
+    await writeFile(path.join(server.root, "launchers", "1.2.0", "linux-x64", "nametag"), "tampered bytes!!!!!");
+    const outcome = await updater.checkNow();
+
+    assert.equal(outcome.status, "staged"); // the app update went ahead
+    assert.deepEqual(offered, []);
+    assert.equal(await readFile(stagedFile, "utf8").catch(() => null), null);
+  });
+});

@@ -13,6 +13,8 @@ export interface FakeAppBehaviour {
   readonly crashAfterMs?: number;
   /** Report this version as staged shortly after starting. */
   readonly stage?: string;
+  /** Report this launcher version as staged shortly after starting. */
+  readonly stageLauncher?: string;
   /** Don't exit when asked to shut down. */
   readonly ignoreShutdown?: boolean;
 }
@@ -25,7 +27,7 @@ export interface AppEvent {
   readonly launcherVersion?: string;
 }
 
-function source({ healthy = true, crashAfterMs, stage, ignoreShutdown = false }: FakeAppBehaviour): string {
+function source({ healthy = true, crashAfterMs, stage, stageLauncher, ignoreShutdown = false }: FakeAppBehaviour): string {
   return `
 const fs = require("node:fs");
 const path = require("node:path");
@@ -45,6 +47,7 @@ ${ignoreShutdown ? "" : 'process.on("disconnect", () => process.exit(0));'}
 if (${healthy}) process.send({ type: "healthy" });
 ${crashAfterMs === undefined ? "" : `setTimeout(() => { record("crash"); process.exit(3); }, ${crashAfterMs});`}
 ${stage === undefined ? "" : `setTimeout(() => process.send({ type: "staged", version: ${JSON.stringify(stage)} }), 30);`}
+${stageLauncher === undefined ? "" : `setTimeout(() => process.send({ type: "launcher-staged", version: ${JSON.stringify(stageLauncher)} }), 30);`}
 setInterval(() => {}, 1000);
 `;
 }

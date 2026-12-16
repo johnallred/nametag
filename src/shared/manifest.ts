@@ -14,6 +14,12 @@ export interface Artifact {
   readonly sha256: string;
 }
 
+/** A launcher executable for one platform. The launcher's own version is separate from the app's. */
+export interface LauncherBuild extends Artifact {
+  /** The launcher version this file is, e.g. "1.2.0". */
+  readonly version: string;
+}
+
 export interface Release {
   readonly version: string;
   readonly channel: string;
@@ -29,6 +35,8 @@ export interface Release {
   readonly minVersion?: string;
   /** Per-platform builds, keyed like "darwin-arm64". Absent means `artifact` is for everyone. */
   readonly artifacts?: Readonly<Record<string, Artifact>>;
+  /** Per-platform launcher executables, keyed like "darwin-arm64". Lets the app stage a newer launcher (ADR-0007). */
+  readonly launchers?: Readonly<Record<string, LauncherBuild>>;
 }
 
 /**
@@ -185,6 +193,7 @@ export function validateRelease(value: unknown): Release {
   const minVersion = value.minVersion === undefined ? undefined : requireVersion(value, "minVersion");
 
   const artifacts = readArtifacts(value.artifacts);
+  const launchers = readLaunchers(value.launchers);
   const release: Release = {
     version: requireVersion(value, "version"),
     channel: requireNonEmptyString(value, "channel"),
@@ -200,6 +209,7 @@ export function validateRelease(value: unknown): Release {
     ...(rolloutPercent === undefined ? {} : { rolloutPercent }),
     ...(minVersion === undefined ? {} : { minVersion }),
     ...(artifacts === undefined ? {} : { artifacts }),
+    ...(launchers === undefined ? {} : { launchers }),
   };
   if (minVersion !== undefined && compareVersions(minVersion, release.version) > 0) {
     throw new ManifestError("release.minVersion must not be newer than release.version");
@@ -231,6 +241,38 @@ function readArtifacts(value: unknown): Record<string, Artifact> | undefined {
     result[key] = { url: requireNonEmptyString(entry, "url", `artifacts.${key}.url`), size: requireSize(entry), sha256: requireSha256(entry) };
   }
   return result;
+}
+
+/** Like `artifacts`, plus the launcher version each file is. */
+function readLaunchers(value: unknown): Record<string, LauncherBuild> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    throw new ManifestError("release.launchers must be an object");
+  }
+  const result: Record<string, LauncherBuild> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!/^[a-z0-9]+-[a-z0-9]+$/.test(key) || !isRecord(entry)) {
+      throw new ManifestError(`release.launchers["${key}"] must be an object under a key like "linux-x64"`);
+    }
+    result[key] = {
+      version: requireVersion(entry, "version"),
+      url: requireNonEmptyString(entry, "url", `launchers.${key}.url`),
+      size: requireSize(entry),
+      sha256: requireSha256(entry),
+    };
+  }
+  return result;
+}
+
+/**
+ * The launcher build this machine should move to, or null. Only strictly newer
+ * versions count, so a manifest can never push a launcher backwards.
+ */
+export function launcherUpdateFor(release: Release, platformKey: string, runningLauncherVersion: string): LauncherBuild | null {
+  const build = release.launchers?.[platformKey];
+  return build !== undefined && compareVersions(build.version, runningLauncherVersion) > 0 ? build : null;
 }
 
 function requireNonEmptyString(record: Record<string, unknown>, key: string, label = key): string {

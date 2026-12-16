@@ -37,6 +37,11 @@ export interface SupervisorOptions {
   readonly shutdownTimeoutMs?: number;
   readonly restartBaseMs?: number;
   readonly restartMaxMs?: number;
+  /**
+   * Called when a healthy app says a new launcher is staged (ADR-0007). Absent
+   * means this launcher does not self-update and the message is ignored.
+   */
+  readonly onLauncherStaged?: (version: string) => Promise<void>;
 }
 
 /** One app process and what we know about it. */
@@ -57,7 +62,7 @@ interface Instance {
 }
 
 export class Supervisor {
-  readonly #options: Required<SupervisorOptions>;
+  readonly #options: Required<Omit<SupervisorOptions, "onLauncherStaged">> & Pick<SupervisorOptions, "onLauncherStaged">;
   #state: LauncherState;
   #current: string;
   #instance: Instance | null = null;
@@ -178,8 +183,28 @@ export class Supervisor {
       this.#onStaged(instance, typed.version).catch((error: unknown) => {
         this.#options.log.error("switching versions failed; staying on current", { error });
       });
+    } else if (typed?.type === "launcher-staged" && typeof typed.version === "string") {
+      void this.#onLauncherStaged(instance, typed.version);
     } else {
       this.#options.log.warn("ignoring unknown message from app", { message });
+    }
+  }
+
+  async #onLauncherStaged(instance: Instance, version: string): Promise<void> {
+    const { log, onLauncherStaged } = this.#options;
+    if (!onLauncherStaged) {
+      log.info("ignoring staged launcher; self-update is not enabled", { launcherVersion: version });
+      return;
+    }
+    // Same bar as an app switch: only from the current, healthy app, one at a time.
+    if (this.#instance !== instance || !instance.healthy || this.#switching || this.#stopped) {
+      log.warn("ignoring staged launcher; not in a state to update", { launcherVersion: version });
+      return;
+    }
+    try {
+      await onLauncherStaged(version);
+    } catch (error) {
+      log.error("launcher update failed; staying on the current launcher", { error });
     }
   }
 

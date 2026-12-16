@@ -197,4 +197,50 @@ describe("Supervisor", () => {
     await waitFor(() => lines.some((line) => line.includes("previously failed here")), 2000, "rejection");
     assert.deepEqual(await starts(), ["1.0.0"]);
   });
+
+  describe("launcher-staged messages", () => {
+    it("hands a healthy app's staged launcher version to the callback", async () => {
+      const seen: string[] = [];
+      const { supervisor } = await setup({ "1.0.0": { stageLauncher: "1.2.0" } }, "1.0.0", {
+        overrides: { onLauncherStaged: async (version) => void seen.push(version) },
+      });
+      supervisor.start();
+      await waitFor(() => seen.length > 0);
+      assert.deepEqual(seen, ["1.2.0"]);
+    });
+
+    it("ignores it from an app that never reported healthy", async () => {
+      const seen: string[] = [];
+      const { supervisor, has } = await setup({ "1.0.0": { healthy: false, stageLauncher: "1.2.0" } }, "1.0.0", {
+        overrides: { onLauncherStaged: async (version) => void seen.push(version), healthTimeoutMs: 5_000 },
+      });
+      supervisor.start();
+      await waitFor(has((event) => event.event === "start"));
+      await sleep(200);
+      assert.deepEqual(seen, []);
+    });
+
+    it("leaves the app running when the launcher has no self-update callback", async () => {
+      const { supervisor, has, starts } = await setup({ "1.0.0": { stageLauncher: "1.2.0" } }, "1.0.0");
+      supervisor.start();
+      await waitFor(has((event) => event.event === "start"));
+      await sleep(200);
+      assert.deepEqual(await starts(), ["1.0.0"]);
+      assert.equal(await has((event) => event.event === "crash")(), false);
+    });
+
+    it("survives a callback that throws", async () => {
+      const { supervisor, has, starts } = await setup({ "1.0.0": { stageLauncher: "1.2.0" } }, "1.0.0", {
+        overrides: {
+          onLauncherStaged: async () => {
+            throw new Error("boom");
+          },
+        },
+      });
+      supervisor.start();
+      await waitFor(has((event) => event.event === "start"));
+      await sleep(200);
+      assert.deepEqual(await starts(), ["1.0.0"]);
+    });
+  });
 });

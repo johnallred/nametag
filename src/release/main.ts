@@ -5,6 +5,7 @@
 //                   [--key <file> | NAMETAG_SIGNING_KEY=<base64>]
 //                   [--channel stable] [--min-launcher 1.0.0] [--valid-days 30]
 //                   [--layout versioned|flat]
+//                   [--launcher-target <platform>=<file> ... --launcher-version <x.y.z>]
 //   release refresh [--root <dir>] [--key <file> | NAMETAG_SIGNING_KEY=<base64>]
 //                   [--valid-days 30]
 //   release verify  [--root <dir>] --public-key <file>
@@ -19,6 +20,7 @@ const USAGE = `usage:
                   [--key <file> | env NAMETAG_SIGNING_KEY]
                   [--channel <name>] [--min-launcher <x.y.z>] [--valid-days <n>]
                   [--layout versioned|flat]
+                  [--launcher-target <platform>=<file> ... --launcher-version <x.y.z>]
   release refresh [--root <dir>] [--key <file> | env NAMETAG_SIGNING_KEY] [--valid-days <n>]
   release verify  [--root <dir>] --public-key <file>`;
 
@@ -93,6 +95,8 @@ async function runPublish(args: readonly string[]): Promise<void> {
       rollout: { type: "string" },
       "min-version": { type: "string" },
       target: { type: "string", multiple: true },
+      "launcher-target": { type: "string", multiple: true },
+      "launcher-version": { type: "string" },
       "min-launcher": { type: "string", default: "1.0.0" },
       "valid-days": { type: "string", default: "30" },
       layout: { type: "string", default: "versioned" },
@@ -116,6 +120,10 @@ async function runPublish(args: readonly string[]): Promise<void> {
     ...(values.target === undefined
       ? {}
       : { targets: Object.fromEntries(values.target.map((pair) => pair.split("=", 2) as [string, string])) }),
+    ...(values["launcher-target"] === undefined
+      ? {}
+      : { launcherTargets: Object.fromEntries(values["launcher-target"].map((pair) => pair.split("=", 2) as [string, string])) }),
+    ...(values["launcher-version"] === undefined ? {} : { launcherVersion: values["launcher-version"] }),
     layout: values.layout,
     ...(values.rollout === undefined ? {} : { rolloutPercent: Number(values.rollout) }),
     validDays: Number(values["valid-days"]),

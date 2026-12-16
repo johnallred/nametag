@@ -255,3 +255,55 @@ describe("verify", () => {
     await assert.rejects(verify({ root, publicKey: keys.publicKey }), /no manifest.json/);
   });
 });
+
+describe("launcher builds", () => {
+  async function withLauncher() {
+    const env = await setup();
+    const launcherPath = path.join(env.dir, "nametag");
+    await writeFile(launcherPath, "launcher bytes");
+    return { ...env, launcherPath };
+  }
+
+  it("stores each launcher build and lists it, signed, in the manifest", async () => {
+    const { keys, root, artifactPath, launcherPath, readManifest } = await withLauncher();
+    await publish({
+      artifactPath,
+      version: "1.1.0",
+      privateKey: keys.privateKey,
+      root,
+      launcherTargets: { "linux-x64": launcherPath, "win32-x64": launcherPath },
+      launcherVersion: "1.2.0",
+      now,
+    });
+    const release = await readManifest();
+    const build = release.launchers?.["linux-x64"];
+    assert.equal(build?.version, "1.2.0");
+    assert.equal(build?.url, "launchers/1.2.0/linux-x64/nametag");
+    assert.equal(release.launchers?.["win32-x64"]?.url, "launchers/1.2.0/win32-x64/nametag.exe");
+    assert.equal(build?.sha256, createHash("sha256").update("launcher bytes").digest("hex"));
+    assert.equal(await readFile(path.join(root, build?.url ?? ""), "utf8"), "launcher bytes");
+  });
+
+  it("needs a launcher version alongside the files", async () => {
+    const { keys, root, artifactPath, launcherPath } = await withLauncher();
+    await assert.rejects(
+      publish({ artifactPath, version: "1.1.0", privateKey: keys.privateKey, root, launcherTargets: { "linux-x64": launcherPath }, now }),
+      /--launcher-version is required/,
+    );
+  });
+
+  it("carries the launchers forward into the next app release", async () => {
+    const { keys, root, artifactPath, launcherPath, readManifest } = await withLauncher();
+    await publish({ artifactPath, version: "1.1.0", privateKey: keys.privateKey, root, launcherTargets: { "linux-x64": launcherPath }, launcherVersion: "1.2.0", now });
+    await publish({ artifactPath, version: "1.1.1", privateKey: keys.privateKey, root, now });
+    assert.equal((await readManifest()).launchers?.["linux-x64"]?.version, "1.2.0");
+  });
+
+  it("verify passes, then fails when a launcher file is changed", async () => {
+    const { keys, root, artifactPath, launcherPath } = await withLauncher();
+    await publish({ artifactPath, version: "1.1.0", privateKey: keys.privateKey, root, launcherTargets: { "linux-x64": launcherPath }, launcherVersion: "1.2.0", now });
+    await verify({ root, publicKey: keys.publicKey, now });
+    await writeFile(path.join(root, "launchers", "1.2.0", "linux-x64", "nametag"), "something else");
+    await assert.rejects(verify({ root, publicKey: keys.publicKey, now }), /launcher .* does not match/);
+  });
+});
