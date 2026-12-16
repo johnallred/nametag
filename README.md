@@ -59,6 +59,10 @@ launcher (single executable, embeds Node) ◀──IPC──▶ app (versions/<v
 - Waits until the app is idle before switching, logs going offline and back online,
   fails clearly on an unwritable data folder, cleans up old versions.
 
+## Try each feature
+
+[docs/DEMOS.md](docs/DEMOS.md) has 25 short demos you can run on your own machine, one per feature above: rollback, interrupted and resumed downloads, rejected signatures, staged rollout, channels, pinning, fleet stats, launcher self-update and more. Each lists the commands to run and the log lines to look for. Set up once with `bash demo-kit/setup.sh`.
+
 ## Testing locally
 
 The update server runs on your machine, so the whole loop (publish, download, verify,
@@ -300,6 +304,7 @@ src/server/     static update server and /stats
 src/release/    keygen, publish, refresh, verify
 src/build/      app bundle, launcher executable, install layout
 test/           mirrors src/, plus e2e/ and smoke/
+demo-kit/       helper scripts and tiny test apps for docs/DEMOS.md (not part of the product)
 ```
 
 There are no runtime dependencies. Everything that runs on a client uses Node's standard
