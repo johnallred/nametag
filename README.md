@@ -36,6 +36,29 @@ launcher (single executable, embeds Node) ◀──IPC──▶ app (versions/<v
 - **Probation and rollback.** A new version must report healthy within 10 s and stay up
   for 30 s. Otherwise the launcher switches back and never tries that version again.
 
+## Features
+
+**Safe updates**
+- Ed25519-signed manifests; size and SHA-256 checked before anything runs; no downgrades.
+- Atomic version switch, automatic rollback of a version that crashes or never reports
+  healthy, and a permanent "known bad" list ([ADR-0006](docs/adr/0006-health-check-and-rollback.md)).
+- Graceful shutdown with a deadline, app state kept across updates (fields a newer
+  version added survive an older one saving), one launcher per install.
+- The launcher updates itself from a signed release ([ADR-0007](docs/adr/0007-launcher-self-update.md)).
+
+**Control for operators** ([ADR-0008](docs/adr/0008-release-controls.md))
+- Release channels (`--channel beta`) and staged rollout (`--rollout 10`).
+- Per-client pin (`NAMETAG_PINNED_VERSION`) and mandatory minimum versions (`--min-version`).
+- Per-platform builds (`--target linux-x64=<file>`).
+- `release verify` checks a published tree, for CI.
+- Fleet counts by version and platform at `/stats`; turn telemetry off with `NAMETAG_TELEMETRY=off`.
+
+**Robust delivery** ([ADR-0009](docs/adr/0009-resilient-delivery.md))
+- Resumable downloads with progress logging, retries with backoff, `Retry-After`,
+  conditional manifest requests (ETag and 304), jittered polling.
+- Waits until the app is idle before switching, logs going offline and back online,
+  fails clearly on an unwritable data folder, cleans up old versions.
+
 ## Testing locally
 
 The update server runs on your machine, so the whole loop (publish, download, verify,
@@ -193,6 +216,64 @@ gh release create v1.1.0 releases/manifest.json releases/app-1.1.0.cjs --latest
 GitHub Release (a flat list of files). The default layout, `artifacts/<version>/app.cjs`,
 is what the local server uses.
 
+## Command reference
+
+### Release tool (`npm run release -- <command>`)
+
+| Command | Purpose |
+|---|---|
+| `keygen [--out keys]` | Create an Ed25519 key pair. Keep the private key secret. |
+| `publish --artifact <app.cjs> --version <x.y.z>` | Sign and publish a release into `--root` (default `releases`). |
+| `refresh` | Re-sign the latest manifest to extend its expiry. Keeps channel and rollout unless changed. |
+| `verify --public-key <file>` | Check the manifest signature, expiry, and every file's size and hash. |
+
+`publish` options: `--key <file>` (or env `NAMETAG_SIGNING_KEY`), `--channel <name>`
+(default `stable`), `--rollout <0-100>`, `--min-version <x.y.z>` (clients older than this
+update even when pinned), `--target <platform>=<file>` (repeatable), `--min-launcher <x.y.z>`,
+`--valid-days <n>` (default 30), `--layout versioned|flat`, and
+`--launcher-target <platform>=<file>` (repeatable) with `--launcher-version <x.y.z>` to
+offer a new launcher. Platform keys look like `linux-x64`, `darwin-arm64`, `win32-x64`.
+
+### Update server (`npm run server -- --root releases`)
+
+`--port` (default 8080), `--host` (default `127.0.0.1`), `--manifest-max-age <seconds>`
+(default 0, always fresh). `GET /stats` returns client counts by version and platform.
+
+### Client settings
+
+Each setting comes from, in order: an environment variable, `config.json` in the data
+directory, then the built-in default. Invalid values are logged and skipped.
+
+| Setting | Env variable | Default |
+|---|---|---|
+| Manifest URL | `NAMETAG_MANIFEST_URL` | built in at release time |
+| Channel | `NAMETAG_CHANNEL` | `stable` |
+| Pinned version | `NAMETAG_PINNED_VERSION` | none |
+| Poll interval | `NAMETAG_POLL_INTERVAL_SECONDS` | 3600 |
+| First check delay | `NAMETAG_FIRST_CHECK_DELAY_SECONDS` | 10 |
+| Retry backoff start | `NAMETAG_RETRY_BASE_SECONDS` | 60 |
+| Longest wait for idle | `NAMETAG_MAX_DEFER_SECONDS` | 900 |
+| Tick interval | `NAMETAG_TICK_INTERVAL_MS` | 5000 |
+| Data directory | `NAMETAG_DATA_DIR` | per-OS location |
+| Telemetry | `NAMETAG_TELEMETRY=off` | on |
+
+The launcher also reads `NAMETAG_HEALTH_TIMEOUT_MS`, `NAMETAG_PROBATION_MS` and
+`NAMETAG_SHUTDOWN_TIMEOUT_MS` (for tests and demos).
+
+### Updating the launcher
+
+Build the new launcher, then publish a release that offers it:
+
+```sh
+npm run release -- publish --artifact app.cjs --version 1.2.0 --key keys/signing.key \
+  --launcher-target linux-x64=dist/launcher/nametag --launcher-version 1.2.0
+```
+
+Installed launchers fetch it on their next poll, verify it, and swap themselves while the
+app is running. A launcher built before this feature cannot do this, so the first
+launcher with it must be installed by hand. See the limits in
+[ADR-0007](docs/adr/0007-launcher-self-update.md).
+
 ## Tests
 
 ```sh
@@ -214,9 +295,9 @@ on Windows, macOS and Linux. The [release](.github/workflows/release.yml) and
 ```
 src/shared/     manifest format and rules, signing, semver, atomic writes, logging
 src/app/        the program: ticker, persisted state, updater, config
-src/launcher/   lock, cleanup, supervisor (switching, probation, rollback)
-src/server/     static update server
-src/release/    keygen, publish, refresh
+src/launcher/   lock, cleanup, supervisor (switching, probation, rollback), self-update
+src/server/     static update server and /stats
+src/release/    keygen, publish, refresh, verify
 src/build/      app bundle, launcher executable, install layout
 test/           mirrors src/, plus e2e/ and smoke/
 ```

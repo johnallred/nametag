@@ -32,8 +32,8 @@ wherever the data directory happens to be.
 
 - The only on-disk "commit" of an update is the rename of `current`, which makes the
   crash analysis in [DESIGN.md](../../DESIGN.md#atomicity-what-happens-if-we-crash-at-each-step) short.
-- The launcher doesn't update itself. Each release declares `minLauncherVersion`, and the
-  app won't stage a release its launcher can't run. Self-updating the launcher is
-  documented future work.
+- Each release declares `minLauncherVersion`, and the app won't stage a release its
+  launcher can't run. The launcher can replace itself from a signed release
+  ([ADR-0007](0007-launcher-self-update.md)).
 - This is the same shape used by Squirrel (and so VS Code and Slack on Windows) and by
   Chrome's versioned install directories.

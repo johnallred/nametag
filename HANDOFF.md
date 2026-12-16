@@ -1,20 +1,23 @@
-# HANDOFF (updated 2026-11-23)
+# HANDOFF (updated 2026-12-15)
 
 ## Done
-- `release publish --layout flat`: writes app-<version>.cjs next to manifest.json
-  (GitHub release assets are flat). Default layout unchanged. Tests added (174 pass).
-- .github/workflows/release.yml: on v* tag, test, build, sign, `gh release create --latest`.
-- .github/workflows/refresh-manifest.yml: weekly re-sign of latest manifest (30-day expiry).
-- README: "Testing locally" and "Testing remotely with GitHub" sections.
+- Core: signed manifests, launcher with probation and rollback, app-side updater, static
+  server, release CLI (keygen, publish, refresh, verify), GitHub workflows, CI on 3 OSes.
+- 24 onsite features (channels, rollout, pin, mandatory, resume, ETag, jitter, idle wait,
+  per-platform builds, prune, graceful shutdown, verify, /stats, and more) merged to main.
+- Launcher self-update (ADR-0007): staged by the app, swapped by the launcher. 292 tests
+  pass; a live run took launcher 1.1.0 to 1.2.0 on Linux.
+- Docs: README (features, command reference), DESIGN.md, ADR-0007 to 0009.
 
-## Not done / not verified
-- Workflows have never run on GitHub (no push yet). gh CLI flags unverified in Actions.
-- Real GitHub redirect to the CDN, and the latest/download caching delay, are untested.
-- Remote demo installs to demo/github-client (local demo keeps demo/client).
-- Launcher binaries are not attached to releases; first install is still `build install`.
+## Failed / not verified
+- GitHub workflows have never run (nothing on GitHub when written). gh flags unverified.
+- Launcher self-update on Windows (rename of a running exe) and macOS (signing) is untested.
+- No watchdog if a new launcher swaps in but will not start; recovery is manual
+  (nametag.old is kept until the new launcher runs).
+- Telemetry is on by default (opt-out). Reconsider before real users.
 
 ## Next, and why
-1. Set secret NAMETAG_SIGNING_KEY + variable NAMETAG_PUBLIC_KEY, make repo public
-   (anonymous latest/download needs it), push, tag v1.0.0, watch the Release workflow.
-2. Tag v1.1.0 with a client built from the GitHub manifest URL; confirm it updates.
-3. Decide whether to use a fresh key pair for the public repo (keys/ is gitignored).
+1. Push main and run the Release workflow, then tag v1.1.0 and confirm a client updates.
+2. Try launcher self-update on a Mac and a Windows machine before relying on it.
+3. Add a watchdog: old launcher waits for the new one to report healthy, else swaps back.
+4. Decide on a fresh key pair for the public repo (keys/ is gitignored).
