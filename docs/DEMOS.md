@@ -28,6 +28,76 @@ Every demo that starts with `fresh 1.0.0` resets the scratch world itself. Betwe
 
 Three tiny apps are copied into `practice/`: `broken.cjs` (dies at startup), `crashy.cjs` (healthy for 6 seconds, then exits) and `stuck.cjs` (ignores shutdown requests). `slow-server.mjs` serves releases slowly so downloads can be watched or interrupted, and `load.mjs` is a small load generator.
 
+## Start here: the basics
+
+Run these four first. They show the product working normally, before any of the special cases.
+
+### A. See it run: install, then update
+
+**Say:** This is the whole product in one loop. A client is installed at 1.0.0 and polls a server. I publish 1.0.1, and the client downloads it, verifies it against the signed manifest, switches over in a fraction of a second and keeps going.
+
+```sh
+# T4
+source practice/env.sh; fresh 1.0.0
+# T1: npm run server -- --root practice/releases
+# T3: tail -F practice/client/logs/app.log practice/client/logs/launcher.log
+# T2:
+client
+# T4: after a couple of ticks, publish the next version
+ship 1.0.1
+# T4, a few seconds later:
+cat practice/client/current; ls practice/client/versions     # 1.0.1, then 1.0.0 and 1.0.1
+```
+
+**Point at:** `tick` lines on version 1.0.0 and a `no update` line every 2 seconds. After `ship`, in order: `downloading release`, four `download progress` lines, `download verified`, `update staged`, then `switching version` from 1.0.0 to 1.0.1, `shutting down`, `stopped`, `app starting` with `probation` true, `app healthy` and `handoff complete` with `downtimeMs` (tens of milliseconds). About 30 seconds later `new version confirmed` ends probation.
+
+**Where to look:** T3 (the log tail), then T4 for the `cat` and `ls`.
+
+### B. State survives an update
+
+**Say:** The program has a tick counter. An update must not reset it.
+
+```sh
+# T4, right after demo A finishes (the client is still running):
+cat practice/client/app-state.json
+```
+
+**Point at:** in T3, the `stopped` line for 1.0.0 shows its final `ticks`, the `started` line for 1.0.1 shows the same `ticks`, and the next `tick` is one higher. The `cat` shows the saved count.
+
+**Where to look:** T3 (scroll back to the switch), then T4.
+
+### C. Run it without the launcher
+
+**Say:** The app only updates itself when a launcher is supervising it. Run on its own it is just the ticker, which is how you develop it.
+
+```sh
+# T4 (stop the client in T2 first, or use a different terminal)
+NAMETAG_DATA_DIR=practice/plain-data node src/app/main.ts
+# Ctrl+C after a few ticks
+```
+
+**Point at:** `updates disabled` with reason `not started by the launcher`, the `started` line showing `"updates":"disabled"`, and ticks every 5 seconds.
+
+**Where to look:** the terminal you ran it in.
+
+### D. Change a setting with config.json
+
+**Say:** Operators can tune a client with a small file in its data folder, with no rebuild. A bad value is logged and skipped. It never stops the program.
+
+```sh
+# T4
+source practice/env.sh; fresh 1.0.0
+echo '{"tickIntervalMs": 1000, "pollIntervalSeconds": "oops"}' > practice/client/config.json
+# T2:
+client
+# stop with Ctrl+C when done, then
+rm practice/client/config.json
+```
+
+**Point at:** a `warn` line `ignoring invalid setting` naming `pollIntervalSeconds` and its source `config.json`, then `tick` lines once a second instead of every 5. Settings come from, in order, an environment variable, then `config.json`, then the built-in default.
+
+**Where to look:** T2 (the client output).
+
 ## Demos 1 to 12
 
 ### 1. Roll back a crash loop
