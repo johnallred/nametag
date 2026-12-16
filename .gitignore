@@ -5,4 +5,7 @@ releases/
 *.pem
 *.key
 demo/
+demo/client
+demo/client/nametag
 keys-github/
+.DS_Store
