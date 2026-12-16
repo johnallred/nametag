@@ -4,6 +4,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Updater, type UpdaterOptions } from "../../src/app/updater.ts";
+import { publish } from "../../src/release/commands.ts";
 import { createLogger } from "../../src/shared/log.ts";
 import { dataLayout } from "../../src/shared/paths.ts";
 import { decodePublicKey } from "../../src/shared/signing.ts";
@@ -32,14 +33,16 @@ describe("Updater", () => {
     const layout = dataLayout(await makeTempDir());
     const updater = new Updater({
       manifestUrl: target.manifestUrl,
-      publicKey: decodePublicKey(target.keys.publicKey),
+      publicKeys: [decodePublicKey(target.keys.publicKey)],
       installedVersion: "1.0.0",
       launcherVersion: "1.0.0",
       badVersions: new Set(),
+      clientId: "test-client",
       layout,
       log: silentLogger,
       pollIntervalMs: 60_000,
       initialDelayMs: 0,
+      initialSpreadMs: 0,
       onStaged: () => {},
       ...overrides,
     });
@@ -123,7 +126,28 @@ describe("Updater", () => {
       const target = await freshServer();
       await target.publishVersion("1.1.0", V2);
       const imposter = await freshServer();
-      const { updater } = await makeUpdater(target, { publicKey: decodePublicKey(imposter.keys.publicKey) });
+      const { updater } = await makeUpdater(target, { publicKeys: [decodePublicKey(imposter.keys.publicKey)] });
+      await assert.rejects(updater.checkNow(), /signature is invalid/);
+    });
+
+    it("accepts a manifest signed by any one of several trusted keys", async () => {
+      const target = await freshServer();
+      await target.publishVersion("1.1.0", V2);
+      const other = await freshServer();
+      const { updater } = await makeUpdater(target, {
+        publicKeys: [decodePublicKey(other.keys.publicKey), decodePublicKey(target.keys.publicKey)],
+      });
+      assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+    });
+
+    it("rejects a manifest signed by a key that is not in the trusted list", async () => {
+      const target = await freshServer();
+      await target.publishVersion("1.1.0", V2);
+      const a = await freshServer();
+      const b = await freshServer();
+      const { updater } = await makeUpdater(target, {
+        publicKeys: [decodePublicKey(a.keys.publicKey), decodePublicKey(b.keys.publicKey)],
+      });
       await assert.rejects(updater.checkNow(), /signature is invalid/);
     });
 
@@ -214,6 +238,9 @@ describe("Updater", () => {
       const failures = lines.filter((line) => line.includes("update check failed"));
       assert.equal(failures.length, 2);
       assert.match(failures[1] ?? "", /"consecutiveFailures":2/);
+      // Backoff doubles from the base: 5 ms after the first failure, 10 ms after the second.
+      assert.match(failures[0] ?? "", /"retryInMs":5\b/);
+      assert.match(failures[1] ?? "", /"retryInMs":10\b/);
     });
 
     it("stop() aborts a request in flight without reporting a failure", async () => {
@@ -237,5 +264,422 @@ describe("Updater", () => {
       assert.ok(aborted);
       assert.deepEqual(lines.filter((line) => line.includes("update check failed")), []);
     });
+  });
+});
+
+describe("Updater per-platform artifacts", () => {
+  async function setup(platformKey: string, targets: Record<string, string>) {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    const dir = await makeTempDir();
+    const files: Record<string, string> = {};
+    for (const [key, content] of Object.entries(targets)) {
+      files[key] = path.join(dir, `${key}.cjs`);
+      await writeFile(files[key], content);
+    }
+    const generic = path.join(dir, "generic.cjs");
+    await writeFile(generic, "generic build");
+    await publish({ artifactPath: generic, version: "1.1.0", privateKey: server.keys.privateKey, root: server.root, targets: files });
+    const layout = dataLayout(await makeTempDir());
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout,
+      log: silentLogger,
+      pollIntervalMs: 60_000,
+      platformKey,
+      onStaged: () => {},
+    });
+    after(() => updater.stop());
+    return { updater, layout };
+  }
+
+  it("stages the build for its own platform", async () => {
+    const { updater, layout } = await setup("linux-x64", { "linux-x64": "linux build", "win32-x64": "windows build" });
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+    assert.equal(await readFile(path.join(layout.versions, "1.1.0", "app.cjs"), "utf8"), "linux build");
+  });
+
+  it("declines a release that has no build for its platform", async () => {
+    const { updater } = await setup("darwin-arm64", { "linux-x64": "linux build" });
+    const outcome = await updater.checkNow();
+    assert.equal(outcome.status === "no-update" && outcome.reason, "no-artifact-for-platform");
+  });
+});
+
+describe("Updater offline logging", () => {
+  function offlineError(code: string): TypeError {
+    return new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
+  }
+
+  async function run(failWith: () => Error, failures: number) {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.0.0", V1);
+    const lines: string[] = [];
+    let left = failures;
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout: dataLayout(await makeTempDir()),
+      log: createLogger({ component: "test", sinks: [(line) => lines.push(line)] }),
+      pollIntervalMs: 20,
+      retryBaseMs: 5,
+      initialDelayMs: 0,
+      jitter: 0,
+      onStaged: () => {},
+      fetch: (input, init) => {
+        if (left > 0) {
+          left -= 1;
+          return Promise.reject(failWith());
+        }
+        return fetch(input, init);
+      },
+    });
+    after(() => updater.stop());
+    updater.start();
+    await waitFor(() => lines.some((line) => line.includes("no update")), 5000);
+    return lines;
+  }
+
+  it("logs one offline line for repeated network failures, then back online once", async () => {
+    const lines = await run(() => offlineError("ECONNREFUSED"), 3);
+    assert.equal(lines.filter((l) => l.includes("offline; will keep retrying")).length, 1);
+    assert.equal(lines.filter((l) => l.includes("back online")).length, 1);
+    assert.equal(lines.filter((l) => l.includes("update check failed")).length, 0);
+  });
+
+  it("still warns about failures that are not network failures", async () => {
+    const lines = await run(() => new Error("boom"), 2);
+    assert.equal(lines.filter((l) => l.includes("update check failed")).length, 2);
+    assert.equal(lines.filter((l) => l.includes("offline")).length, 0);
+    assert.equal(lines.filter((l) => l.includes("back online")).length, 0);
+  });
+});
+
+describe("Updater resumable downloads", () => {
+  const BIG = `console.log("${"y".repeat(2000)}");`;
+
+  async function setup(overrides: (server: ReleaseServer) => Partial<UpdaterOptions>) {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.1.0", BIG);
+    const layout = dataLayout(await makeTempDir());
+    const logs: string[] = [];
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout,
+      log: createLogger({ component: "test", sinks: [(line) => logs.push(line)] }),
+      pollIntervalMs: 60_000,
+      initialDelayMs: 0,
+      onStaged: () => {},
+      ...overrides(server),
+    });
+    after(() => updater.stop());
+    return { updater, layout, logs, server };
+  }
+
+  /** The first artifact response ends after `fraction` of the bytes, as a dropped connection would. */
+  function cutOnce(fraction: number, onRange: (range: string | null) => void): typeof fetch {
+    let cut = false;
+    return async (input, init) => {
+      const url = String(input);
+      const range = new Headers(init?.headers).get("range");
+      if (url.includes("app.cjs")) {
+        onRange(range);
+      }
+      const real = await fetch(input, init);
+      if (!url.includes("app.cjs") || cut) {
+        return real;
+      }
+      cut = true;
+      const bytes = Buffer.from(await real.arrayBuffer());
+      const part = bytes.subarray(0, Math.floor(bytes.length * fraction));
+      // error() discards anything still queued, so hand over the bytes first and fail on the next pull.
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(part);
+            return;
+          }
+          // Give the file stream time to flush what it has, as a real stall would.
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          controller.error(new TypeError("terminated"));
+        },
+      });
+      return new Response(body, { status: 200 });
+    };
+  }
+
+  it("resumes with a Range request after the connection drops, and ends verified", async () => {
+    const ranges: Array<string | null> = [];
+    const { updater, layout } = await setup(() => ({ fetch: cutOnce(0.4, (range) => ranges.push(range)) }));
+
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+
+    assert.equal(ranges.length, 2);
+    assert.equal(ranges[0], null);
+    assert.match(ranges[1] ?? "", /^bytes=\d+-$/);
+    assert.equal(await readFile(path.join(layout.versions, "1.1.0", "app.cjs"), "utf8"), BIG);
+  });
+
+  it("starts over when the server ignores Range and answers 200", async () => {
+    const ranges: Array<string | null> = [];
+    // Strip the Range header so the real server answers 200 with the whole body.
+    const base = cutOnce(0.4, (range) => ranges.push(range));
+    const { updater, layout } = await setup(() => ({
+      fetch: (input, init) => {
+        const headers = new Headers(init?.headers);
+        headers.delete("range");
+        return base(input, { ...init, headers });
+      },
+    }));
+
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+    assert.equal(await readFile(path.join(layout.versions, "1.1.0", "app.cjs"), "utf8"), BIG);
+  });
+
+  it("rejects a corrupted partial file, then stages cleanly on the next check", async () => {
+    const { updater, layout } = await setup(() => ({}));
+    const partialDir = path.join(layout.versions, "1.1.0.partial");
+    await mkdir(partialDir, { recursive: true });
+    await writeFile(path.join(partialDir, "app.cjs"), "z".repeat(500));
+
+    await assert.rejects(updater.checkNow(), /sha256|bytes/);
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+    assert.equal(await readFile(path.join(layout.versions, "1.1.0", "app.cjs"), "utf8"), BIG);
+  });
+});
+
+describe("Updater conditional manifest requests", () => {
+  it("sends If-None-Match after the first poll, gets 304, re-sends the full manifest after a publish, and still checks expiry", async () => {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.0.0", V1);
+    const layout = dataLayout(await makeTempDir());
+    const seen: Array<{ ifNoneMatch: string | null; status: number }> = [];
+    let clock = new Date();
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout,
+      log: silentLogger,
+      pollIntervalMs: 60_000,
+      initialDelayMs: 0,
+      onStaged: () => {},
+      now: () => clock,
+      fetch: async (input, init) => {
+        const response = await fetch(input, init);
+        if (String(input).endsWith("manifest.json")) {
+          seen.push({ ifNoneMatch: new Headers(init?.headers).get("if-none-match"), status: response.status });
+        }
+        return response;
+      },
+    });
+    after(() => updater.stop());
+
+    const first = await updater.checkNow();
+    assert.equal(first.status === "no-update" && first.reason, "not-newer");
+    const second = await updater.checkNow();
+    assert.equal(second.status === "no-update" && second.reason, "not-newer");
+    assert.deepEqual(seen.map((s) => s.status), [200, 304]);
+    assert.equal(seen[0]?.ifNoneMatch, null);
+    assert.ok(seen[1]?.ifNoneMatch);
+
+    // A new publish changes the manifest, so the old tag gets a full 200 and the release is picked up.
+    await sleep(15);
+    await server.publishVersion("1.1.0", V2);
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+    assert.equal(seen[2]?.status, 200);
+
+    // A 304 must not let an expired manifest through.
+    clock = new Date(Date.now() + 90 * 24 * 60 * 60 * 1000);
+    const expired = await updater.checkNow();
+    assert.equal(seen[3]?.status, 304);
+    assert.equal(expired.status === "no-update" && expired.reason, "expired");
+  });
+});
+
+describe("Updater load spreading", () => {
+  async function build(overrides: Partial<UpdaterOptions>, fetchImpl: typeof fetch) {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.0.0", V1);
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout: dataLayout(await makeTempDir()),
+      log: silentLogger,
+      pollIntervalMs: 60_000,
+      onStaged: () => {},
+      fetch: fetchImpl,
+      ...overrides,
+    });
+    after(() => updater.stop());
+    return updater;
+  }
+
+  it("places the first check initialDelayMs plus a random share of initialSpreadMs after start", async () => {
+    const times: number[] = [];
+    const updater = await build(
+      { initialDelayMs: 100, initialSpreadMs: 400, random: () => 0.5, jitter: 0 },
+      (input, init) => {
+        times.push(performance.now());
+        return fetch(input, init);
+      },
+    );
+    const started = performance.now();
+    updater.start();
+    await waitFor(() => times.length > 0);
+    const waited = (times[0] ?? 0) - started;
+    assert.ok(waited >= 290 && waited < 700, `first check came after ${waited} ms, expected about 300`);
+  });
+
+  it("never retries sooner than a Retry-After the server sent", async () => {
+    const times: number[] = [];
+    const updater = await build({ initialDelayMs: 0, initialSpreadMs: 0, retryBaseMs: 5, jitter: 0 }, async (input, init) => {
+      if (String(input).endsWith("manifest.json")) {
+        times.push(performance.now());
+        return new Response("busy", { status: 503, headers: { "Retry-After": "1" } });
+      }
+      return fetch(input, init);
+    });
+    updater.start();
+    await waitFor(() => times.length >= 2, 5000);
+    const gap = (times[1] ?? 0) - (times[0] ?? 0);
+    assert.ok(gap >= 950, `second attempt came ${gap} ms after the first; backoff alone would be about 5 ms`);
+  });
+});
+
+describe("Updater disk space check", () => {
+  async function setup(free: number) {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.1.0", V2);
+    const layout = dataLayout(await makeTempDir());
+    const lines: string[] = [];
+    const asked: string[] = [];
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout,
+      log: createLogger({ component: "test", sinks: [(line) => lines.push(line)] }),
+      pollIntervalMs: 60_000,
+      freeBytes: async (dir) => {
+        asked.push(dir);
+        return free;
+      },
+      onStaged: () => {},
+    });
+    after(() => updater.stop());
+    return { updater, layout, lines, asked };
+  }
+
+  it("refuses to start a download with too little room, and does not report the release as staged", async () => {
+    const { updater, layout, lines } = await setup(10 * 1024 * 1024);
+    await assert.rejects(updater.checkNow(), /not enough disk space/);
+    assert.ok(lines.some((line) => line.includes("not enough disk space")));
+    assert.deepEqual(await readdir(layout.versions).catch(() => []), []);
+  });
+
+  it("stages normally when there is room, asking about the volume that holds versions/", async () => {
+    const { updater, layout, asked } = await setup(10 * 1024 * 1024 * 1024);
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+    assert.deepEqual(asked, [layout.versions]);
+  });
+
+  it("the default check reads the real disk and finds room for a small release", async () => {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.1.0", V2);
+    const updater = new Updater({
+      manifestUrl: server.manifestUrl,
+      publicKeys: [decodePublicKey(server.keys.publicKey)],
+      clientId: "test-client",
+      installedVersion: "1.0.0",
+      launcherVersion: "1.0.0",
+      badVersions: new Set(),
+      layout: dataLayout(await makeTempDir()),
+      log: silentLogger,
+      pollIntervalMs: 60_000,
+      onStaged: () => {},
+    });
+    after(() => updater.stop());
+    assert.deepEqual(await updater.checkNow(), { status: "staged", version: "1.1.0" });
+  });
+});
+
+describe("Updater client identification", () => {
+  async function headersSeen(env: string | undefined, clientId: string | undefined) {
+    const server = await startReleaseServer();
+    after(() => server.close());
+    await server.publishVersion("1.0.0", V1);
+    const seen: Headers[] = [];
+    const previous = process.env.NAMETAG_TELEMETRY;
+    if (env === undefined) delete process.env.NAMETAG_TELEMETRY;
+    else process.env.NAMETAG_TELEMETRY = env;
+    try {
+      const updater = new Updater({
+        manifestUrl: server.manifestUrl,
+        publicKeys: [decodePublicKey(server.keys.publicKey)],
+        installedVersion: "1.0.0",
+        launcherVersion: "1.0.0",
+        badVersions: new Set(),
+        layout: dataLayout(await makeTempDir()),
+        log: silentLogger,
+        pollIntervalMs: 60_000,
+        onStaged: () => {},
+        clientId: clientId ?? "test-client",
+        fetch: (input, init) => {
+          seen.push(new Headers(init?.headers));
+          return fetch(input, init);
+        },
+      });
+      after(() => updater.stop());
+      await updater.checkNow();
+    } finally {
+      if (previous === undefined) delete process.env.NAMETAG_TELEMETRY;
+      else process.env.NAMETAG_TELEMETRY = previous;
+    }
+    return seen[0];
+  }
+
+  it("sends a user agent and the client id on manifest requests", async () => {
+    const headers = await headersSeen(undefined, "abc-123");
+    assert.equal(headers?.get("x-nametag-client"), "abc-123");
+    assert.match(headers?.get("user-agent") ?? "", /^nametag\/1\.0\.0 \(\S+-\S+\)$/);
+  });
+
+  it("sends neither when NAMETAG_TELEMETRY=off", async () => {
+    const headers = await headersSeen("off", "abc-123");
+    assert.equal(headers?.get("x-nametag-client"), null);
+    assert.doesNotMatch(headers?.get("user-agent") ?? "", /^nametag\//);
   });
 });

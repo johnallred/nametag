@@ -51,6 +51,8 @@ export function dataLayout(dataDir: string) {
     launcherState: path.join(dataDir, "launcher-state.json"),
     /** app: the program's own state. */
     appState: path.join(dataDir, "app-state.json"),
+    /** app: random per-install ID, used to pick a rollout bucket. */
+    clientId: path.join(dataDir, "client-id"),
     /** user/operator: optional overrides. */
     config: path.join(dataDir, "config.json"),
     /** one file per process: launcher.log, app.log. */

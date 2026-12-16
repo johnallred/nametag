@@ -14,16 +14,23 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 
 export interface Lock {
+  readonly held: true;
   /** Synchronous, so it can run in a process 'exit' handler. */
   release(): void;
 }
 
-/** Takes the lock, or returns null if another live process holds it. */
-export async function acquireLock(file: string): Promise<Lock | null> {
+/** Another live process owns the lock; `holderPid` is null if the file could not be read. */
+export interface LockBusy {
+  readonly held: false;
+  readonly holderPid: number | null;
+}
+
+/** Takes the lock, or says who holds it. */
+export async function acquireLock(file: string): Promise<Lock | LockBusy> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       await writeFile(file, `${process.pid}\n`, { flag: "wx" });
-      return { release: () => releaseIfOurs(file) };
+      return { held: true, release: () => releaseIfOurs(file) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw error;
@@ -31,12 +38,12 @@ export async function acquireLock(file: string): Promise<Lock | null> {
     }
     const holder = Number.parseInt(await readFile(file, "utf8").catch(() => ""), 10);
     if (Number.isInteger(holder) && holder > 0 && isAlive(holder)) {
-      return null;
+      return { held: false, holderPid: holder };
     }
     // Stale: its owner is gone. Remove it and try once more.
     await rm(file, { force: true });
   }
-  return null;
+  return { held: false, holderPid: null };
 }
 
 function isAlive(pid: number): boolean {

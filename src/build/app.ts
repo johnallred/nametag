@@ -21,7 +21,9 @@ export async function buildApp({ version, outFile, publicKey, manifestUrl }: Bui
   // every client in a bundle that can never update itself again.
   parseVersion(version);
   if (publicKey !== undefined) {
-    decodePublicKey(publicKey);
+    for (const key of publicKey.split(",")) {
+      decodePublicKey(key);
+    }
   }
   if (manifestUrl !== undefined) {
     assertAllowedUpdateUrl(new URL(manifestUrl), "manifest URL");

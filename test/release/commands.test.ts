@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { keygen, MANIFEST_FILE, publish, refresh } from "../../src/release/commands.ts";
+import { keygen, MANIFEST_FILE, manifestFileFor, publish, refresh, verify } from "../../src/release/commands.ts";
 import { readSignedManifest } from "../../src/shared/manifest.ts";
 import { decodePublicKey, generateSigningKeyPair } from "../../src/shared/signing.ts";
 import { makeTempDir } from "../helpers.ts";
@@ -175,5 +175,83 @@ describe("refresh", () => {
     const { keys, root, artifactPath } = await setup();
     await publish({ artifactPath, version: "1.0.0", privateKey: keys.privateKey, root, now });
     await assert.rejects(refresh({ root, privateKey: generateSigningKeyPair().privateKey, now }), /can't be verified/);
+  });
+});
+
+describe("rollout", () => {
+  it("is signed into the manifest by publish, kept by a plain refresh, and changed by refresh --rollout", async () => {
+    const { keys, root, artifactPath, readManifest } = await setup();
+    await publish({ artifactPath, version: "1.0.0", privateKey: keys.privateKey, root, now, rolloutPercent: 40 });
+    assert.equal((await readManifest()).rolloutPercent, 40);
+
+    await refresh({ root, privateKey: keys.privateKey, now });
+    assert.equal((await readManifest()).rolloutPercent, 40);
+
+    await refresh({ root, privateKey: keys.privateKey, now, rolloutPercent: 100 });
+    assert.equal((await readManifest()).rolloutPercent, 100);
+  });
+
+  it("refuses an out-of-range percentage at publish time", async () => {
+    const { keys, root, artifactPath } = await setup();
+    await assert.rejects(publish({ artifactPath, version: "1.0.0", privateKey: keys.privateKey, root, now, rolloutPercent: 150 }), /rolloutPercent/);
+  });
+});
+
+describe("channels", () => {
+  it("publishes a beta release without touching the stable manifest", async () => {
+    const { keys, root, artifactPath } = await setup();
+    await publish({ artifactPath, version: "1.0.0", privateKey: keys.privateKey, root, now });
+    const stableBefore = await readFile(path.join(root, MANIFEST_FILE), "utf8");
+
+    await publish({ artifactPath, version: "1.0.1", privateKey: keys.privateKey, root, now, channel: "beta" });
+
+    assert.equal(await readFile(path.join(root, MANIFEST_FILE), "utf8"), stableBefore);
+    const beta = readSignedManifest(JSON.parse(await readFile(path.join(root, "manifest-beta.json"), "utf8")), decodePublicKey(keys.publicKey));
+    assert.equal(beta.channel, "beta");
+    assert.equal(beta.version, "1.0.1");
+  });
+
+  it("refreshes one channel at a time", async () => {
+    const { keys, root, artifactPath } = await setup();
+    await publish({ artifactPath, version: "1.0.0", privateKey: keys.privateKey, root, now, channel: "beta" });
+    const refreshed = await refresh({ root, privateKey: keys.privateKey, now, channel: "beta", validDays: 14 });
+    assert.equal(refreshed.channel, "beta");
+    await assert.rejects(refresh({ root, privateKey: keys.privateKey, now }), /no manifest.json/);
+  });
+
+  it("rejects a channel name that is not a safe file name", () => {
+    assert.throws(() => manifestFileFor("../x"), /channel must be/);
+    assert.equal(manifestFileFor("stable"), "manifest.json");
+    assert.equal(manifestFileFor("beta"), "manifest-beta.json");
+  });
+});
+
+describe("verify", () => {
+  it("accepts a freshly published release", async () => {
+    const { keys, root, artifactPath } = await setup();
+    await publish({ artifactPath, version: "1.0.0", privateKey: keys.privateKey, root, now });
+    const release = await verify({ root, publicKey: keys.publicKey, now });
+    assert.equal(release.version, "1.0.0");
+  });
+
+  const failures: Array<[string, (ctx: Awaited<ReturnType<typeof setup>>) => Promise<void>, (ctx: Awaited<ReturnType<typeof setup>>) => object, RegExp]> = [
+    ["an artifact whose bytes changed (same size)", async ({ root }) => writeFile(path.join(root, "artifacts", "1.0.0", "app.cjs"), "console.log('HELLO');"), () => ({}), /sha256/],
+    ["an artifact of the wrong size", async ({ root }) => writeFile(path.join(root, "artifacts", "1.0.0", "app.cjs"), "short"), () => ({}), /bytes, manifest says/],
+    ["a missing artifact", async ({ root }) => (await import("node:fs/promises")).rm(path.join(root, "artifacts", "1.0.0", "app.cjs")), () => ({}), /missing/],
+    ["an expired manifest", async () => {}, () => ({ now: new Date("2027-06-01T00:00:00Z") }), /expired/],
+    ["a manifest signed by another key", async () => {}, () => ({ publicKey: generateSigningKeyPair().publicKey }), /signature is invalid/],
+  ];
+  for (const [label, damage, options, message] of failures) {
+    it(`rejects ${label}`, async () => {
+      const ctx = await setup();
+      await publish({ artifactPath: ctx.artifactPath, version: "1.0.0", privateKey: ctx.keys.privateKey, root: ctx.root, now });
+      await damage(ctx);
+      await assert.rejects(verify({ root: ctx.root, publicKey: ctx.keys.publicKey, now, ...options(ctx) }), message);
+    });
+  }
+
+  it("says so when there is no manifest at all", async () => {
+    const { keys, root } = await setup();
+    await assert.rejects(verify({ root, publicKey: keys.publicKey }), /no manifest.json/);
   });
 });

@@ -18,6 +18,8 @@ export interface UpdateServerOptions {
   /** The release directory to serve. */
   readonly root: string;
   readonly log: Logger;
+  /** How long caches may serve the manifest without asking again. 0 means always revalidate. */
+  readonly manifestMaxAgeSeconds?: number;
 }
 
 const CONTENT_TYPES: Readonly<Record<string, string>> = {
@@ -26,9 +28,17 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
   ".cjs": "text/javascript; charset=utf-8",
 };
 
+interface ClientSeen {
+  readonly version: string;
+  readonly target: string;
+  readonly lastSeen: number;
+}
+
 export function createUpdateServer(options: UpdateServerOptions): Server {
+  // In memory only: a restart resets the counts, which is fine for a fleet view.
+  const clients = new Map<string, ClientSeen>();
   return createServer((request, response) => {
-    handle(request, response, options).catch((error: unknown) => {
+    handle(request, response, options, clients).catch((error: unknown) => {
       options.log.error("request failed", { url: request.url, error });
       if (!response.headersSent) {
         respond(response, 500);
@@ -41,7 +51,7 @@ export function createUpdateServer(options: UpdateServerOptions): Server {
   });
 }
 
-async function handle(request: IncomingMessage, response: ServerResponse, { root, log }: UpdateServerOptions): Promise<void> {
+async function handle(request: IncomingMessage, response: ServerResponse, { root, log, manifestMaxAgeSeconds = 0 }: UpdateServerOptions, clients: Map<string, ClientSeen>): Promise<void> {
   const started = performance.now();
   response.on("finish", () => {
     log.info("request", {
@@ -57,6 +67,11 @@ async function handle(request: IncomingMessage, response: ServerResponse, { root
     return;
   }
 
+  if (new URL(request.url ?? "/", "http://x").pathname === "/stats") {
+    respondJson(response, statsFrom(clients, Date.now()));
+    return;
+  }
+
   const filePath = await resolveInsideRoot(root, request.url ?? "/");
   const info = filePath === null ? null : await stat(filePath).catch(() => null);
   if (filePath === null || info === null || !info.isFile()) {
@@ -64,23 +79,62 @@ async function handle(request: IncomingMessage, response: ServerResponse, { root
     return;
   }
 
-  response.writeHead(200, {
+  rememberClient(request, filePath, clients);
+
+  // Only the manifest gets an ETag: it changes, and everything else is immutable.
+  const cacheControl = cacheControlFor(filePath, manifestMaxAgeSeconds);
+  const etag = isManifest(filePath) ? `"${info.size}-${Math.round(info.mtimeMs)}"` : undefined;
+  if (etag !== undefined && request.headers["if-none-match"] === etag) {
+    // Same Cache-Control as a 200: the client keeps asking, it just does not re-download.
+    response.writeHead(304, { ETag: etag, "Cache-Control": cacheControl });
+    response.end();
+    return;
+  }
+
+  // Only the open-ended form the client sends: "bytes=N-".
+  const start = parseRangeStart(request.headers.range, info.size);
+  if (start === "unsatisfiable") {
+    respond(response, 416, { "Content-Range": `bytes */${info.size}` });
+    return;
+  }
+  response.writeHead(start === null ? 200 : 206, {
     "Content-Type": CONTENT_TYPES[path.extname(filePath)] ?? "application/octet-stream",
-    "Content-Length": info.size,
-    "Cache-Control": cacheControlFor(filePath),
+    "Content-Length": info.size - (start ?? 0),
+    "Cache-Control": cacheControl,
+    "Accept-Ranges": "bytes",
+    ...(etag === undefined ? {} : { ETag: etag }),
+    ...(start === null ? {} : { "Content-Range": `bytes ${start}-${info.size - 1}/${info.size}` }),
   });
   if (request.method === "HEAD") {
     response.end();
     return;
   }
-  await pipeline(createReadStream(filePath), response);
+  await pipeline(createReadStream(filePath, { start: start ?? 0 }), response);
 }
 
-// The manifest changes with every release, so caches must revalidate it.
-// Artifacts never change once published (a new release gets a new version
-// path), so they can be cached forever, which is what makes a CDN effective.
-function cacheControlFor(filePath: string): string {
-  return path.basename(filePath) === "manifest.json" ? "no-cache" : "public, max-age=31536000, immutable";
+/** The start offset of "bytes=N-", null if there is no usable Range header, or "unsatisfiable". */
+function parseRangeStart(header: string | undefined, size: number): number | null | "unsatisfiable" {
+  const match = /^bytes=(\d+)-$/.exec(header ?? "");
+  if (!match) {
+    return null;
+  }
+  const start = Number(match[1]);
+  return start >= size ? "unsatisfiable" : start;
+}
+
+// The manifest changes with every release, so by default caches must revalidate it.
+// With a max age, a CDN can absorb the polling load, at the cost of a release
+// taking up to that long to reach every client. Artifacts never change once
+// published, so they can be cached forever.
+function isManifest(filePath: string): boolean {
+  return /^manifest(-[a-z0-9-]+)?\.json$/.test(path.basename(filePath));
+}
+
+function cacheControlFor(filePath: string, manifestMaxAgeSeconds: number): string {
+  if (isManifest(filePath)) {
+    return manifestMaxAgeSeconds > 0 ? `public, max-age=${manifestMaxAgeSeconds}` : "no-cache";
+  }
+  return "public, max-age=31536000, immutable";
 }
 
 /**
@@ -109,6 +163,37 @@ export async function resolveInsideRoot(root: string, requestUrl: string): Promi
   const relative = path.relative(realRoot, realCandidate);
   const escapes = relative === "" || relative.split(path.sep)[0] === ".." || path.isAbsolute(relative);
   return escapes ? null : realCandidate;
+}
+
+/** Records who asked for the manifest, from the headers the app sends. Anything else is ignored. */
+function rememberClient(request: IncomingMessage, filePath: string, clients: Map<string, ClientSeen>): void {
+  const clientId = request.headers["x-nametag-client"];
+  const agent = /^nametag\/(\S+) \((\S+)\)$/.exec(request.headers["user-agent"] ?? "");
+  if (typeof clientId === "string" && clientId.length <= 64 && agent && path.basename(filePath) === "manifest.json") {
+    clients.set(clientId, { version: agent[1] ?? "unknown", target: agent[2] ?? "unknown", lastSeen: Date.now() });
+  }
+}
+
+/** Clients seen in the last 24 hours, counted by version and by target. */
+export function statsFrom(clients: ReadonlyMap<string, ClientSeen>, now: number): { clients: number; byVersion: Record<string, number>; byTarget: Record<string, number> } {
+  const byVersion: Record<string, number> = {};
+  const byTarget: Record<string, number> = {};
+  let total = 0;
+  for (const seen of clients.values()) {
+    if (now - seen.lastSeen > 24 * 60 * 60 * 1000) {
+      continue;
+    }
+    total += 1;
+    byVersion[seen.version] = (byVersion[seen.version] ?? 0) + 1;
+    byTarget[seen.target] = (byTarget[seen.target] ?? 0) + 1;
+  }
+  return { clients: total, byVersion, byTarget };
+}
+
+function respondJson(response: ServerResponse, body: unknown): void {
+  const text = `${JSON.stringify(body)}\n`;
+  response.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" });
+  response.end(text);
 }
 
 function respond(response: ServerResponse, status: number, headers: Record<string, string> = {}): void {

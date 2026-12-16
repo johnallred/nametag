@@ -7,7 +7,7 @@ import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Logger } from "../shared/log.ts";
 import type { DataLayout } from "../shared/paths.ts";
-import { isValidVersion } from "../shared/semver.ts";
+import { compareVersions, isValidVersion } from "../shared/semver.ts";
 
 export async function cleanUp(layout: DataLayout, keep: ReadonlySet<string>, log: Logger): Promise<void> {
   for (const name of await list(layout.root)) {
@@ -21,6 +21,22 @@ export async function cleanUp(layout: DataLayout, keep: ReadonlySet<string>, log
       await remove(path.join(layout.versions, name), log);
     }
     // Anything else isn't ours to judge; leave it alone.
+  }
+}
+
+/**
+ * Deletes installed versions older than `current` that are not in `keep`.
+ *
+ * Safe to run while the app is running, unlike `cleanUp`: it never touches
+ * *.partial folders or *.tmp files (the app may be mid-download or mid-write),
+ * and never touches a version newer than `current` (that one may be staged and
+ * waiting for the switch).
+ */
+export async function pruneOldVersions(layout: DataLayout, current: string, keep: ReadonlySet<string>, log: Logger): Promise<void> {
+  for (const name of await list(layout.versions)) {
+    if (isValidVersion(name) && !keep.has(name) && compareVersions(name, current) < 0) {
+      await remove(path.join(layout.versions, name), log);
+    }
   }
 }
 

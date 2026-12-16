@@ -7,11 +7,20 @@ import path from "node:path";
 import { writeFileAtomic } from "../shared/fs.ts";
 import { createSignedManifest, readSignedManifest, type Release } from "../shared/manifest.ts";
 import { compareVersions, parseVersion } from "../shared/semver.ts";
-import { decodePrivateKey, generateSigningKeyPair } from "../shared/signing.ts";
+import { decodePrivateKey, decodePublicKey, generateSigningKeyPair } from "../shared/signing.ts";
 
 export const PRIVATE_KEY_FILE = "signing.key";
 export const PUBLIC_KEY_FILE = "signing.pub";
 export const MANIFEST_FILE = "manifest.json";
+
+/** Stable keeps the original file name; every other channel gets its own manifest. */
+export function manifestFileFor(channel: string): string {
+  // The name becomes part of a path, so keep it to a safe alphabet.
+  if (!/^[a-z0-9-]+$/.test(channel)) {
+    throw new Error(`channel must be lowercase letters, digits and dashes, got "${channel}"`);
+  }
+  return channel === "stable" ? MANIFEST_FILE : `manifest-${channel}.json`;
+}
 
 export interface KeygenResult {
   readonly privateKeyPath: string;
@@ -49,6 +58,12 @@ export interface PublishOptions {
   readonly root: string;
   readonly channel?: string;
   readonly minLauncherVersion?: string;
+  /** 0 to 100. Omit to release to everyone. */
+  readonly rolloutPercent?: number;
+  /** Clients older than this get the release regardless of pins. */
+  readonly minVersion?: string;
+  /** Per-platform builds: platform key to built file, e.g. { "linux-x64": "dist/linux.cjs" }. */
+  readonly targets?: Readonly<Record<string, string>>;
   /**
    * Where the artifact goes relative to the manifest. "versioned" (default) uses
    * `artifacts/<version>/app.cjs`, for the static update server. "flat" uses
@@ -86,7 +101,7 @@ export async function publish(options: PublishOptions): Promise<Release> {
   const expiresAt = expiryFrom(now, validDays);
 
   const privateKey = decodePrivateKey(options.privateKey);
-  const previous = await readCurrentRelease(root, createPublicKey(privateKey));
+  const previous = await readCurrentRelease(root, createPublicKey(privateKey), channel);
   if (previous && compareVersions(version, previous.version) <= 0) {
     // Clients only accept strictly newer versions (ADR-0004), so publishing
     // this would be ignored at best. Catch the mistake here instead.
@@ -98,6 +113,15 @@ export async function publish(options: PublishOptions): Promise<Release> {
   const relativeUrl = artifactPathFor(version, layout);
   await storeArtifact(path.join(root, relativeUrl), artifact, sha256);
 
+  const artifacts: Record<string, { url: string; size: number; sha256: string }> = {};
+  for (const [key, file] of Object.entries(options.targets ?? {})) {
+    const content = await readFile(file);
+    const digest = createHash("sha256").update(content).digest("hex");
+    const url = `artifacts/${version}/${key}/app.cjs`;
+    await storeArtifact(path.join(root, url), content, digest);
+    artifacts[key] = { url, size: content.length, sha256: digest };
+  }
+
   const release: Release = {
     version,
     channel,
@@ -105,6 +129,9 @@ export async function publish(options: PublishOptions): Promise<Release> {
     expiresAt,
     minLauncherVersion,
     artifact: { url: relativeUrl, size: artifact.length, sha256 },
+    ...(options.rolloutPercent === undefined ? {} : { rolloutPercent: options.rolloutPercent }),
+    ...(options.minVersion === undefined ? {} : { minVersion: options.minVersion }),
+    ...(Object.keys(artifacts).length === 0 ? {} : { artifacts }),
   };
   await writeManifest(root, release, privateKey);
   return release;
@@ -114,6 +141,10 @@ export interface RefreshOptions {
   readonly root: string;
   /** Base64 PKCS#8 Ed25519 private key. */
   readonly privateKey: string;
+  /** Widen (or narrow) the rollout while re-signing. Omit to keep what is there. */
+  readonly rolloutPercent?: number;
+  /** Which channel's manifest to re-sign. Defaults to stable. */
+  readonly channel?: string;
   readonly validDays?: number;
   readonly now?: Date;
 }
@@ -126,12 +157,12 @@ export interface RefreshOptions {
  * accepting updates. Run this on a schedule (e.g. weekly, with the default
  * 30-day validity) to keep the current manifest fresh between releases.
  */
-export async function refresh({ root, privateKey: encodedKey, validDays = 30, now = new Date() }: RefreshOptions): Promise<Release> {
+export async function refresh({ root, privateKey: encodedKey, channel = "stable", rolloutPercent, validDays = 30, now = new Date() }: RefreshOptions): Promise<Release> {
   const expiresAt = expiryFrom(now, validDays);
   const privateKey = decodePrivateKey(encodedKey);
-  const current = await readCurrentRelease(root, createPublicKey(privateKey));
+  const current = await readCurrentRelease(root, createPublicKey(privateKey), channel);
   if (!current) {
-    throw new Error(`no ${MANIFEST_FILE} in ${root}; publish a release first`);
+    throw new Error(`no ${manifestFileFor(channel)} in ${root}; publish a release first`);
   }
   // Refuse to extend the life of a manifest whose artifact has gone missing
   // or changed: every client would download it and fail verification.
@@ -140,14 +171,51 @@ export async function refresh({ root, privateKey: encodedKey, validDays = 30, no
     throw new Error(`artifact for ${current.version} is missing or doesn't match the manifest`);
   }
 
-  const refreshed: Release = { ...current, expiresAt };
+  const refreshed: Release = {
+    ...current, // carries rolloutPercent, now that validateRelease keeps it
+    expiresAt,
+    ...(rolloutPercent === undefined ? {} : { rolloutPercent }),
+  };
   await writeManifest(root, refreshed, privateKey);
   return refreshed;
 }
 
+export interface VerifyOptions {
+  readonly root: string;
+  /** Base64 public key, same format keygen prints. */
+  readonly publicKey: string;
+  readonly now?: Date;
+}
+
+/** Checks a published release directory the way a client would. Throws with a specific reason. */
+export async function verify({ root, publicKey, now = new Date() }: VerifyOptions): Promise<Release> {
+  const text = await readFile(path.join(root, MANIFEST_FILE), "utf8").catch(() => {
+    throw new Error(`no ${MANIFEST_FILE} in ${root}`);
+  });
+  const release = readSignedManifest(JSON.parse(text), decodePublicKey(publicKey));
+  if (Date.parse(release.expiresAt) <= now.getTime()) {
+    throw new Error(`manifest expired at ${release.expiresAt}`);
+  }
+  const artifactFile = path.resolve(root, release.artifact.url);
+  if (path.relative(path.resolve(root), artifactFile).startsWith("..")) {
+    throw new Error(`artifact url ${release.artifact.url} points outside ${root}`);
+  }
+  const bytes = await readFile(artifactFile).catch(() => {
+    throw new Error(`artifact ${release.artifact.url} is missing from ${root}`);
+  });
+  if (bytes.length !== release.artifact.size) {
+    throw new Error(`artifact is ${bytes.length} bytes, manifest says ${release.artifact.size}`);
+  }
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  if (sha256 !== release.artifact.sha256) {
+    throw new Error(`artifact sha256 is ${sha256}, manifest says ${release.artifact.sha256}`);
+  }
+  return release;
+}
+
 async function writeManifest(root: string, release: Release, privateKey: KeyObject): Promise<void> {
   const manifest = createSignedManifest(release, privateKey);
-  await writeFileAtomic(path.join(root, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
+  await writeFileAtomic(path.join(root, manifestFileFor(release.channel)), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 function expiryFrom(now: Date, validDays: number): string {
@@ -157,11 +225,11 @@ function expiryFrom(now: Date, validDays: number): string {
   return toUtcTimestamp(new Date(now.getTime() + validDays * 24 * 60 * 60 * 1000));
 }
 
-/** The release currently in `<root>/manifest.json`, or null if none yet. */
-async function readCurrentRelease(root: string, publicKey: KeyObject): Promise<Release | null> {
+/** The release currently published on `channel`, or null if none yet. */
+async function readCurrentRelease(root: string, publicKey: KeyObject, channel: string): Promise<Release | null> {
   let text: string;
   try {
-    text = await readFile(path.join(root, MANIFEST_FILE), "utf8");
+    text = await readFile(path.join(root, manifestFileFor(channel)), "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return null;
@@ -173,7 +241,7 @@ async function readCurrentRelease(root: string, publicKey: KeyObject): Promise<R
   } catch (error) {
     // Most likely the wrong key file. Publishing anyway would ship a manifest
     // that every installed client rejects.
-    throw new Error(`existing ${MANIFEST_FILE} can't be verified with this signing key: ${(error as Error).message}`);
+    throw new Error(`existing ${manifestFileFor(channel)} can't be verified with this signing key: ${(error as Error).message}`);
   }
 }
 

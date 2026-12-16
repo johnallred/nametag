@@ -7,6 +7,7 @@
 
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { assertWritable } from "../shared/fs.ts";
 import { createLogger, stdoutSink, type Logger } from "../shared/log.ts";
 import { createFileSink } from "../shared/log-file.ts";
 import { dataLayout, resolveDataDir, type DataLayout } from "../shared/paths.ts";
@@ -19,7 +20,15 @@ import { readTimingOverrides } from "./timings.ts";
 import { LAUNCHER_VERSION } from "./version.ts";
 
 async function main(): Promise<number | null> {
-  const layout = dataLayout(resolveDataDir());
+  const dataDir = resolveDataDir();
+  // Before anything else: there is no log folder yet if the data folder is read-only.
+  try {
+    await assertWritable(dataDir);
+  } catch (error) {
+    console.error(`data folder ${dataDir} is not writable: ${(error as Error).message}`);
+    return 1;
+  }
+  const layout = dataLayout(dataDir);
   await mkdir(layout.logs, { recursive: true });
   const log = createLogger({
     component: "launcher",
@@ -28,8 +37,8 @@ async function main(): Promise<number | null> {
   });
 
   const lock = await acquireLock(layout.lock);
-  if (!lock) {
-    log.warn("another launcher is already running; exiting", { lock: layout.lock });
+  if (!lock.held) {
+    log.warn("another launcher is already running; exiting", { lock: layout.lock, holderPid: lock.holderPid });
     return 0;
   }
   process.on("exit", () => lock.release());

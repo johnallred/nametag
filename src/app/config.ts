@@ -13,14 +13,23 @@
 
 import { readFile } from "node:fs/promises";
 import type { Logger } from "../shared/log.ts";
+import { isValidVersion } from "../shared/semver.ts";
 import { isAllowedUpdateUrl } from "../shared/url-policy.ts";
 
 export interface AppConfig {
   /** Undefined means updates are disabled (e.g. a development build). */
   readonly manifestUrl: string | undefined;
+  /** Which release channel to follow, e.g. "stable" or "beta". */
+  readonly channel: string;
+  /** Hold this client at or below this version. Undefined means no pin. */
+  readonly pinnedVersion: string | undefined;
   readonly pollIntervalMs: number;
   /** Delay before the first update check, so startup and probation settle first. */
   readonly firstCheckDelayMs: number;
+  /** First retry delay after a failed check; doubles per failure up to the poll interval. */
+  readonly retryBaseMs: number;
+  /** The longest a staged update may wait for the app to go idle. */
+  readonly maxDeferMs: number;
   readonly tickIntervalMs: number;
 }
 
@@ -33,6 +42,8 @@ export interface ConfigSources {
 
 const DEFAULT_POLL_INTERVAL_SECONDS = 60 * 60;
 const DEFAULT_FIRST_CHECK_DELAY_SECONDS = 10;
+const DEFAULT_RETRY_BASE_SECONDS = 60;
+const DEFAULT_MAX_DEFER_SECONDS = 15 * 60;
 const DEFAULT_TICK_INTERVAL_MS = 5000;
 
 export async function loadConfig({ configFile, env, builtInManifestUrl, log }: ConfigSources): Promise<AppConfig> {
@@ -62,6 +73,24 @@ export async function loadConfig({ configFile, env, builtInManifestUrl, log }: C
       parseUpdateUrl,
       undefined,
     ),
+    channel: pick(
+      "channel",
+      [
+        ["env NAMETAG_CHANNEL", env.NAMETAG_CHANNEL],
+        ["config.json", file.channel],
+      ],
+      parseChannel,
+      "stable",
+    ),
+    pinnedVersion: pick(
+      "pinnedVersion",
+      [
+        ["env NAMETAG_PINNED_VERSION", env.NAMETAG_PINNED_VERSION],
+        ["config.json", file.pinnedVersion],
+      ],
+      (value) => (typeof value === "string" && isValidVersion(value) ? value : undefined),
+      undefined,
+    ),
     pollIntervalMs:
       1000 *
       pick(
@@ -83,6 +112,28 @@ export async function loadConfig({ configFile, env, builtInManifestUrl, log }: C
         ],
         parseNonNegativeNumber,
         DEFAULT_FIRST_CHECK_DELAY_SECONDS,
+      ),
+    retryBaseMs:
+      1000 *
+      pick(
+        "retryBaseSeconds",
+        [
+          ["env NAMETAG_RETRY_BASE_SECONDS", env.NAMETAG_RETRY_BASE_SECONDS],
+          ["config.json", file.retryBaseSeconds],
+        ],
+        parsePositiveNumber,
+        DEFAULT_RETRY_BASE_SECONDS,
+      ),
+    maxDeferMs:
+      1000 *
+      pick(
+        "maxDeferSeconds",
+        [
+          ["env NAMETAG_MAX_DEFER_SECONDS", env.NAMETAG_MAX_DEFER_SECONDS],
+          ["config.json", file.maxDeferSeconds],
+        ],
+        parsePositiveNumber,
+        DEFAULT_MAX_DEFER_SECONDS,
       ),
     tickIntervalMs: pick(
       "tickIntervalMs",
@@ -116,6 +167,11 @@ async function readConfigFile(configFile: string, log: Logger): Promise<Record<s
   }
   log.warn("config file is not a JSON object; using defaults", { configFile });
   return {};
+}
+
+/** Same alphabet the release tool allows, so a typo is ignored instead of building a bad URL. */
+function parseChannel(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z0-9-]+$/.test(value) ? value : undefined;
 }
 
 function parseUpdateUrl(value: unknown): string | undefined {
